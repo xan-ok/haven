@@ -25,7 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::export_staging::{ExportTarget, StagingDir};
 use crate::export_txn::{ExportCommit, ExportTxn};
-use crate::vault::{VaultError, random_suffix, unix_now};
+use crate::vault::{self, VaultError, random_suffix, unix_now};
 
 pub const FILES_DIR: &str = "files";
 pub const TMP_DIR: &str = "tmp";
@@ -2508,6 +2508,61 @@ fn map_export_write_error(error: &io::Error) -> VaultError {
     }
 }
 
+/// 移动端导出：把单个文件直接解密写入 `target`。
+///
+/// iOS 的「存储到文件」只能把应用沙盒内的文件交给系统导出面板，无法在用户选定
+/// 目录旁创建同卷暂存，因此这里不复用 `export_file` 的原子提交流程。
+/// 安全边界：
+/// - 仍然复用 `decrypt_stream` 的全部认证，认证失败不交付任何字节；
+/// - 目标文件以 0600 创建，失败、取消都会删除半成品；
+/// - 明文只落在应用沙盒内，由调用方在导出结束后删除。
+pub fn export_plain_to_path(
+    vault_dir: &Path,
+    entry: &IndexEntry,
+    master_key: &[u8; 32],
+    target: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), VaultError> {
+    let cipher_path = ciphertext_path(vault_dir, &entry.id);
+    let mut reader = match open_regular_file(&cipher_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(file_missing()),
+        Err(_) => return Err(VaultError::vault_unavailable()),
+    };
+
+    let mut file = vault::create_private_file(target)?;
+    let mut write_error: Option<VaultError> = None;
+    let failed = std::cell::Cell::new(false);
+    let result = {
+        let mut sink = |chunk: &[u8]| {
+            if write_error.is_some() {
+                return;
+            }
+            if let Err(err) = file.write_all(chunk) {
+                failed.set(true);
+                write_error = Some(map_export_write_error(&err));
+            }
+        };
+        let cancelled = || cancel() || failed.get();
+        decrypt_stream(&mut reader, entry, master_key, &cancelled, &mut sink)
+    };
+
+    let outcome = match (write_error, result) {
+        (Some(err), _) => Err(err),
+        (None, Err(err)) if err.code == "IMPORT_CANCELLED" => Err(VaultError::export_cancelled()),
+        (None, Err(err)) => Err(err),
+        (None, Ok(())) if cancel() => Err(VaultError::export_cancelled()),
+        (None, Ok(())) => file
+            .sync_all()
+            .map_err(|_| VaultError::export_write_failed()),
+    };
+
+    if outcome.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    outcome
+}
+
 /// 把索引中的一个条目解密并导出到 `target`。
 ///
 /// 安全边界：
@@ -4533,6 +4588,31 @@ mod tests {
                 "导出临时文件未被清理"
             );
         }
+    }
+
+    /// 移动端导出路径：直接解密到指定文件，字节必须与原文一致。
+    #[test]
+    fn plain_export_matches_source_bytes_and_cleans_on_cancel() {
+        let (temp, vault) = temp_vault();
+        let key = test_key();
+        let plain: Vec<u8> = (0..(CHUNK_SIZE * 2 + 321))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let (ciphertext, mut entry) = encrypt_bytes(&plain, &key);
+        entry.name = "手机 导出.bin".to_string();
+        store_ciphertext(&vault, &entry, &ciphertext);
+
+        let out = export_dir(&temp);
+        let target = out.join("手机 导出.bin");
+        export_plain_to_path(&vault, &entry, &key, &target, &|| false).expect("export");
+        assert_eq!(fs::read(&target).expect("read export"), plain);
+
+        // 取消时必须删除半成品，不留下明文。
+        let cancelled = out.join("cancel.bin");
+        let err = export_plain_to_path(&vault, &entry, &key, &cancelled, &|| true)
+            .expect_err("must cancel");
+        assert_eq!(err.code, "EXPORT_CANCELLED");
+        assert!(!cancelled.exists(), "取消后不得留下部分明文");
     }
 
     #[test]

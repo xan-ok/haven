@@ -39,6 +39,7 @@ import { createDragDropController } from "../lib/dragDropController.js";
 import { createThumbnailController } from "../lib/thumbnailController.js";
 import {
   backupVault,
+  backupVaultArchive,
   cancelImport,
   chooseDirectories,
   chooseDirectory,
@@ -47,12 +48,14 @@ import {
   createFolder,
   deleteFile,
   deleteFolder,
+  discardMobileExport,
   exportFile,
   getPlatformInfo,
   importFiles,
   isTauri,
   listFiles,
   listFolders,
+  lockVault,
   moveFiles,
   normalizeError,
   onFileDrop,
@@ -60,6 +63,8 @@ import {
   onBackupProgress,
   onRestoreProgress,
   onVaultUnavailable,
+  openVault,
+  prepareMobileExport,
   previewImage,
   previewThumbnail,
   previewVideo,
@@ -67,6 +72,7 @@ import {
   renameFile,
   renameFolder,
   restoreVault,
+  restoreVaultArchive,
   setFavorite,
   verifyBackupPassword,
   verifyFiles,
@@ -76,7 +82,7 @@ defineProps({
   vaultName: { type: String, default: "我的保险库" },
   vaultPath: { type: String, default: "" },
 });
-const emit = defineEmits(["lock", "disconnected", "appearance"]);
+const emit = defineEmits(["lock", "disconnected", "appearance", "opened"]);
 
 const PAGE_SIZE = 60;
 const TYPE_OPTIONS = [
@@ -189,6 +195,7 @@ const backupState = ref({ status: "idle", processed: 0, total: 0, bytes: 0 });
 const backupResult = ref(null);
 const restoreState = ref({ status: "idle", processed: 0, total: 0, bytes: 0 });
 const restoreResult = ref(null);
+const openingRestored = ref(false);
 const restoreDialog = ref({ ...IDLE_RESTORE_DIALOG });
 
 let alive = true;
@@ -704,6 +711,39 @@ async function handleExport(file) {
   if (exportDialogOpen || exportingId.value !== null) return;
   exportDialogOpen = true;
   try {
+    if (mobile.value) {
+      // iOS：先解密到应用沙盒，再交给系统「存储到文件」，结束后删除沙盒副本。
+      exportingId.value = file.id;
+      let prepared = null;
+      try {
+        prepared = await prepareMobileExport(file.id);
+        if (!alive) return;
+        const saved = await chooseSavePath(prepared.name, `导出「${file.name}」`);
+        if (!alive) return;
+        if (!saved) {
+          message.info("已取消导出。");
+          return;
+        }
+        message.success(singleExportSuccess(file.name));
+      } catch (err) {
+        if (!alive) return;
+        const normalized = normalizeError(err);
+        if (normalized.code === "NOT_UNLOCKED") {
+          closeDetails();
+          closeAllPreviews();
+          emit("lock");
+          return;
+        }
+        message.error(normalized.message);
+      } finally {
+        if (prepared?.path) {
+          await discardMobileExport(prepared.path).catch(() => {});
+        }
+        exportingId.value = null;
+      }
+      return;
+    }
+
     const target = await chooseSavePath(file.name, `导出「${file.name}」`);
     if (!target || !alive) return;
 
@@ -1261,6 +1301,47 @@ async function handleBackupVault() {
     return;
   }
 
+  if (mobile.value) {
+    // iOS：备份打成一个归档文件，交给系统「存储到文件」保存。
+    backupResult.value = null;
+    backupState.value = { status: "running", processed: 0, total: 0, bytes: 0 };
+    let archive = null;
+    try {
+      archive = await backupVaultArchive();
+      if (!alive) return;
+      backupState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
+      if (!archive) return;
+      const saved = await chooseSavePath(archive.name, "保存加密备份");
+      if (!alive) return;
+      if (!saved) {
+        message.info("已取消备份保存。");
+        return;
+      }
+      backupResult.value = {
+        destination: archive.name,
+        fileCount: archive.fileCount,
+        totalBytes: archive.size,
+      };
+      message.success(`保险库已备份为加密归档：${archive.fileCount} 个文件。`);
+    } catch (err) {
+      if (!alive) return;
+      backupState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
+      const normalized = normalizeError(err);
+      if (normalized.code === "NOT_UNLOCKED") {
+        closeDetails();
+        closeAllPreviews();
+        emit("lock");
+        return;
+      }
+      message.error(normalized.message);
+    } finally {
+      if (archive?.path) {
+        await discardMobileExport(archive.path).catch(() => {});
+      }
+    }
+    return;
+  }
+
   const target = await chooseDirectory("选择保险库备份位置");
   if (!alive || !target) return;
 
@@ -1324,6 +1405,20 @@ async function handleRestoreVault() {
     return;
   }
 
+  if (mobile.value) {
+    // iOS：选择一个加密归档文件，恢复位置固定为应用沙盒。
+    const picked = await chooseFiles("选择 Haven 备份归档");
+    if (!alive || !picked || picked.length === 0) return;
+    restoreResult.value = null;
+    restoreDialog.value = {
+      ...IDLE_RESTORE_DIALOG,
+      open: true,
+      backupDir: picked[0],
+      archive: true,
+    };
+    return;
+  }
+
   const backupDir = await chooseDirectory("选择保险库备份目录");
   if (!alive || !backupDir) return;
 
@@ -1365,23 +1460,48 @@ async function confirmRestorePassword() {
     return;
   }
 
+  const isArchive = Boolean(dialog.archive);
   restoreDialog.value = { ...dialog, busy: true, error: null };
-  try {
-    await verifyBackupPassword(dialog.backupDir, dialog.password);
-  } catch (err) {
-    if (!alive) return;
-    const normalized = normalizeError(err);
-    restoreDialog.value = {
-      ...restoreDialog.value,
-      busy: false,
-      error: { message: normalized.message || "主密码验证未通过。" },
-    };
-    return;
+  // iOS 归档是单个加密文件，密码由后端解包后统一校验；目录型预校验只适用于桌面备份。
+  if (!isArchive) {
+    try {
+      await verifyBackupPassword(dialog.backupDir, dialog.password);
+    } catch (err) {
+      if (!alive) return;
+      const normalized = normalizeError(err);
+      restoreDialog.value = {
+        ...restoreDialog.value,
+        busy: false,
+        error: { message: normalized.message || "主密码验证未通过。" },
+      };
+      return;
+    }
   }
   if (!alive) return;
 
   const { backupDir, password } = restoreDialog.value;
   restoreDialog.value = { ...IDLE_RESTORE_DIALOG };
+
+  if (isArchive) {
+    // 归档恢复：后端解包 → 校验 → 写入应用沙盒，失败不触碰现有保险库。
+    restoreState.value = { status: "running", processed: 0, total: 0, bytes: 0 };
+    try {
+      const summary = await restoreVaultArchive(backupDir, password);
+      if (!alive) return;
+      restoreState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
+      restoreResult.value = {
+        destination: summary.destination,
+        fileCount: summary.fileCount,
+        totalBytes: summary.totalBytes,
+      };
+      message.success(`保险库已恢复：${summary.fileCount} 个文件。`);
+    } catch (err) {
+      if (!alive) return;
+      restoreState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
+      message.error(normalizeError(err).message || "恢复失败，未生成完整保险库。");
+    }
+    return;
+  }
 
   const targetDir = await chooseDirectory("选择恢复位置（将在其中创建「我的保险库」）");
   if (!alive || !targetDir) return;
@@ -1402,6 +1522,31 @@ async function confirmRestorePassword() {
     restoreState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
     const normalized = normalizeError(err);
     message.error(normalized.message || "恢复失败，未生成完整保险库。");
+  }
+}
+
+/**
+ * iOS：切换到刚恢复的保险库。原保险库与原备份保持不变，切换后仍处于锁定状态，
+ * 需输入该备份所属保险库的主密码解锁。
+ */
+async function openRestoredVault() {
+  if (!restoreResult.value || openingRestored.value) return;
+  openingRestored.value = true;
+  let locked = false;
+  try {
+    // 当前保险库仍处于解锁状态，先锁定再切换；原保险库数据保持不变。
+    await lockVault();
+    locked = true;
+    const next = await openVault(restoreResult.value.destination);
+    restoreResult.value = null;
+    emit("opened", next);
+  } catch (err) {
+    if (!alive) return;
+    message.error(normalizeError(err).message || "无法打开恢复后的保险库。");
+    // 已锁定但切换失败时让界面回到锁定屏，避免显示已失效的解锁界面。
+    if (locked) emit("disconnected");
+  } finally {
+    openingRestored.value = false;
   }
 }
 
@@ -1644,9 +1789,30 @@ onBeforeUnmount(() => {
       <p class="haven-import-progress__meta haven-backup__path">
         恢复位置：{{ restoreResult.destination }}
       </p>
-      <p class="haven-import-progress__meta">
+      <p v-if="!mobile" class="haven-import-progress__meta">
         已保留原有文件 ID、名称、文件夹、收藏与密文；原备份未改变。可锁定后通过「打开已有保险库」打开，并使用该备份所属保险库的主密码解锁。
       </p>
+      <p v-else class="haven-import-progress__meta">
+        已保留原有文件 ID、名称、文件夹、收藏与密文；原备份与原保险库均未改变。可切换到恢复后的保险库，并使用该备份所属保险库的主密码解锁。
+      </p>
+      <div
+        v-if="mobile"
+        class="haven-actions__row"
+        style="justify-content: flex-start; margin-top: 10px"
+      >
+        <n-button
+          type="primary"
+          size="small"
+          :loading="openingRestored"
+          :disabled="openingRestored"
+          @click="openRestoredVault"
+        >
+          打开恢复后的保险库
+        </n-button>
+        <n-button size="small" :disabled="openingRestored" @click="restoreResult = null">
+          稍后处理
+        </n-button>
+      </div>
     </div>
 
     <div v-if="batchExportResult" class="haven-import-result">
@@ -1997,7 +2163,6 @@ onBeforeUnmount(() => {
                 </svg>
               </button>
               <button
-                v-if="!mobile"
                 type="button"
                 class="haven-file__export"
                 :disabled="
@@ -2146,7 +2311,6 @@ onBeforeUnmount(() => {
                 移动
               </button>
               <button
-                v-if="!mobile"
                 type="button"
                 class="haven-grid-card__action"
                 :disabled="
@@ -2232,7 +2396,6 @@ onBeforeUnmount(() => {
           校验完整性
         </n-button>
         <n-button
-          v-if="!mobile"
           quaternary
           size="large"
           :loading="backupState.status === 'running'"
@@ -2242,7 +2405,6 @@ onBeforeUnmount(() => {
           备份保险库
         </n-button>
         <n-button
-          v-if="!mobile"
           quaternary
           size="large"
           :loading="restoreState.status === 'running'"

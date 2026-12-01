@@ -4,11 +4,13 @@ import { NButton, NInput } from "naive-ui";
 import { formatFileSize } from "../lib/fileFormat.js";
 import {
   chooseDirectory,
+  chooseFiles,
   getPlatformInfo,
   normalizeError,
   onRestoreProgress,
   openVault,
   restoreVault,
+  restoreVaultArchive,
   unlockVault,
   verifyBackupPassword,
 } from "../lib/vaultClient.js";
@@ -77,6 +79,19 @@ function closeRestoreDialog() {
 /** 选择备份目录后打开密码对话框；取消选择直接返回。 */
 async function startRestore() {
   if (submitting.value || restoreRunning.value || restoreVerifying.value) return;
+  // iOS：选择一个加密归档文件，恢复位置固定为应用沙盒。
+  if (mobile.value) {
+    const picked = await chooseFiles("选择 Haven 备份归档");
+    if (!picked || picked.length === 0) return;
+    restoreError.value = "";
+    restoreResult.value = null;
+    clearRestorePassword();
+    restoreBackupDir.value = picked[0];
+    restoreOpen.value = true;
+    await nextTick();
+    restorePasswordInput.value?.focus();
+    return;
+  }
   const backupDir = await chooseDirectory("选择保险库备份目录");
   if (!backupDir) return;
   restoreError.value = "";
@@ -110,10 +125,12 @@ async function confirmRestore() {
 
   const backupDir = restoreBackupDir.value;
   const backupPassword = restorePassword.value;
+  const isArchive = mobile.value;
   restoreVerifying.value = true;
   restoreDialogError.value = "";
   try {
-    await verifyBackupPassword(backupDir, backupPassword);
+    // iOS 归档由后端一次性解包并校验，这里跳过目录型预校验。
+    if (!isArchive) await verifyBackupPassword(backupDir, backupPassword);
   } catch (err) {
     const normalized = normalizeError(err);
     restoreVerifying.value = false;
@@ -130,6 +147,25 @@ async function confirmRestore() {
   restoreOpen.value = false;
   restoreBackupDir.value = "";
   clearRestorePassword();
+
+  if (isArchive) {
+    // 归档恢复：后端解包 → 校验 → 写入应用沙盒，失败不触碰现有保险库。
+    restoreState.value = { status: "running", processed: 0, total: 0, bytes: 0 };
+    try {
+      const summary = await restoreVaultArchive(backupDir, backupPassword);
+      restoreState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
+      restoreResult.value = {
+        destination: summary.destination,
+        fileCount: summary.fileCount,
+        totalBytes: summary.totalBytes,
+      };
+      restoreError.value = "";
+    } catch (err) {
+      restoreState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
+      restoreError.value = normalizeError(err).message || "恢复失败，未生成完整保险库。";
+    }
+    return;
+  }
 
   const targetDir = await chooseDirectory("选择恢复位置（将在其中创建「我的保险库」）");
   if (!targetDir) return;
@@ -307,6 +343,15 @@ onBeforeUnmount(() => {
           @click="startRestore"
         >
           从备份恢复
+        </n-button>
+        <n-button
+          v-else
+          quaternary
+          size="large"
+          :disabled="submitting || restoreRunning || restoreVerifying"
+          @click="startRestore"
+        >
+          从备份归档恢复
         </n-button>
         <n-button
           type="primary"

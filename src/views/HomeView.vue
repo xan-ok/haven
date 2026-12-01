@@ -33,6 +33,8 @@ const unavailableMessage = ref("");
 const opening = ref(false);
 const themeCenterOpen = ref(false);
 const mobile = ref(false);
+// 移动端进入后台时立即锁定并盖上遮罩，避免任务切换预览暴露保险库内容。
+const privacyCover = ref(false);
 
 const vaultName = computed(() => status.value?.vaultName || "我的保险库");
 const vaultPath = computed(() => status.value?.vaultPath || "");
@@ -83,6 +85,32 @@ async function refreshStatus() {
   } catch {
     showUnavailable("无法读取保险库状态，请重新启动 Haven。");
   }
+}
+
+/**
+ * 移动端生命周期保护：
+ * - 进入后台/锁屏：立即盖上遮罩并锁定保险库（主密钥由后端 zeroize）；
+ * - 回到前台：再次确认已锁定，确认后才移除遮罩，等价于重新要求输入主密码。
+ * 不依赖应用被系统终止时的回调——进程被杀时主密钥随内存一起消失。
+ */
+async function handleVisibilityChange() {
+  if (!mobile.value || !isTauri()) return;
+  if (document.visibilityState === "hidden") {
+    privacyCover.value = true;
+    try {
+      await lockVault();
+    } catch {
+      // 锁定失败也保持遮罩，回到前台会重试。
+    }
+    return;
+  }
+  try {
+    await lockVault();
+  } catch {
+    // 已锁定会返回可忽略的错误。
+  }
+  await refreshStatus();
+  privacyCover.value = false;
 }
 
 async function handleOpenExisting() {
@@ -166,6 +194,7 @@ onMounted(async () => {
     window.addEventListener(name, onActivity, { passive: true })
   );
   idleTimer = window.setInterval(checkIdle, IDLE_CHECK_MS);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   // 移动端无法选择外部目录，隐藏「打开已有保险库 / 重新选择位置」。
   mobile.value = Boolean((await getPlatformInfo()).mobile);
   await refreshStatus();
@@ -173,12 +202,30 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   ACTIVITY_EVENTS.forEach((name) => window.removeEventListener(name, onActivity));
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (idleTimer !== null) window.clearInterval(idleTimer);
 });
 </script>
 
 <template>
   <main class="haven-screen">
+    <div v-if="privacyCover" class="haven-privacy-cover" aria-hidden="true">
+      <div class="haven-privacy-cover__inner">
+        <div class="haven-mark" aria-hidden="true">
+          <svg viewBox="0 0 48 48" fill="none">
+            <rect x="6" y="6" width="36" height="36" rx="9" fill="currentColor" opacity="0.12" />
+            <path
+              d="M24 12c-5.5 0-9.5 3.7-9.5 8.5V31c0 3.6 2.8 5.7 5.7 5.7h7.6c2.9 0 5.7-2.1 5.7-5.7V20.5C33.5 15.7 29.5 12 24 12Z"
+              fill="currentColor"
+            />
+            <rect x="20.5" y="23.5" width="7" height="8.5" rx="1.6" fill="#fff" />
+            <circle cx="24" cy="20.5" r="2.4" fill="#fff" />
+          </svg>
+        </div>
+        <p class="haven-privacy-cover__title">已锁定</p>
+        <p class="haven-privacy-cover__hint">进入 Haven 需要重新输入主密码</p>
+      </div>
+    </div>
     <button
       v-if="view !== 'unlocked'"
       type="button"
@@ -253,6 +300,7 @@ onBeforeUnmount(() => {
       @lock="handleLock"
       @disconnected="handleDisconnected"
       @appearance="themeCenterOpen = true"
+      @opened="handleRestoredOpened"
     />
 
     <section

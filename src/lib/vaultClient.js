@@ -150,6 +150,29 @@ export function exportFile(id, targetPath) {
   return vaultCommand("export_file", { id, targetPath });
 }
 
+/**
+ * 移动端导出（第一步）：把文件解密到应用沙盒，供系统「存储到文件」导出。
+ * 返回 { path, name, size }，导出结束必须调用 discardMobileExport 清理。
+ */
+export function prepareMobileExport(id) {
+  return vaultCommand("prepare_mobile_export", { id });
+}
+
+/** 移动端导出（第三步）：删除沙盒内的明文副本。 */
+export function discardMobileExport(path) {
+  return vaultCommand("discard_mobile_export", { path });
+}
+
+/** 移动端备份：生成单一归档文件；返回 { path, name, size, fileCount }。 */
+export function backupVaultArchive() {
+  return vaultCommand("backup_vault_archive");
+}
+
+/** 移动端恢复：解包归档、校验主密码后恢复。 */
+export function restoreVaultArchive(archivePath, password) {
+  return vaultCommand("restore_vault_archive", { archivePath, password });
+}
+
 /** 删除索引条目及其库内密文；返回 { cleanupPending }。 */
 export function deleteFile(id) {
   return vaultCommand("delete_file", { id });

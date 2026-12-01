@@ -907,6 +907,41 @@ impl AppState {
         )
     }
 
+    /// 读取单个文件的显示名称，用于移动端导出时生成安全文件名。
+    pub fn file_name_of(&self, id: &str) -> Result<String, VaultError> {
+        let (_permit, key, vault_dir) = self.begin_task()?;
+        let index = file_store::Index::load(&vault_dir, &key)?;
+        index
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.name)
+            .ok_or_else(|| VaultError::new("FILE_NOT_FOUND", "找不到该文件。"))
+    }
+
+    /// 移动端导出：直接解密写入调用方给定的沙盒路径（不经过同卷暂存）。
+    pub fn export_file_to_path(
+        &self,
+        id: String,
+        target: PathBuf,
+    ) -> Result<file_store::ExportedFile, VaultError> {
+        let (permit, key, vault_dir) = self.begin_task()?;
+        let _vault_lock = file_store::VaultLock::acquire_shared(&vault_dir)?;
+        let index = file_store::Index::load(&vault_dir, &key)?;
+        let entry = index
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| VaultError::new("FILE_NOT_FOUND", "找不到该文件。"))?;
+        let cancel = || permit.is_cancelled();
+        file_store::export_plain_to_path(&vault_dir, &entry, &key, &target, &cancel)?;
+        Ok(file_store::ExportedFile {
+            name: entry.name,
+            size: entry.size,
+            warning: None,
+        })
+    }
+
     /// 单文件直接删除。独占许可与库级排他锁覆盖整个事务。
     pub fn delete_file(&self, id: String) -> Result<DeletedFile, VaultError> {
         let (permit, key, vault_dir) = self.begin_exclusive_task()?;
@@ -2186,6 +2221,103 @@ mod tests {
             .expect("恢复后应可重新解锁");
         assert_eq!(unlocked.state, "unlocked");
         state.list_files().expect("恢复后应可正常列表");
+    }
+
+    /// iOS 单文件导出：解密到指定路径后字节必须与原文一致。
+    #[test]
+    fn mobile_export_writes_identical_bytes() {
+        let temp = TempDir::new().expect("temp dir");
+        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        state
+            .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
+            .expect("create");
+        let source = temp.path().join("手机导出.txt");
+        let payload: Vec<u8> = (0..7000u32).map(|index| (index % 253) as u8).collect();
+        fs::write(&source, &payload).expect("source");
+        state
+            .import_files(vec![source.to_str().expect("utf8").to_string()], &|_| {})
+            .expect("import");
+        let id = state.list_files().expect("list")[0].id.clone();
+
+        let target = temp.path().join("exported.txt");
+        let exported = state
+            .export_file_to_path(id.clone(), target.clone())
+            .expect("export");
+        assert_eq!(exported.size, payload.len() as u64);
+        assert_eq!(fs::read(&target).expect("read"), payload);
+    }
+
+    /// iOS 备份归档：打包 → 解包 → 主密码校验 → 恢复，内容一致；
+    /// 错误密码与损坏归档都必须被拒绝，且不触碰现有保险库。
+    #[test]
+    fn mobile_backup_archive_round_trip_and_rejects_bad_input() {
+        let temp = TempDir::new().expect("temp dir");
+        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let created = state
+            .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
+            .expect("create");
+        let vault_dir = PathBuf::from(created.vault_path.clone().expect("vault path"));
+        let source = temp.path().join("归档测试.txt");
+        fs::write(&source, b"archive round trip payload").expect("source");
+        state
+            .import_files(vec![source.to_str().expect("utf8").to_string()], &|_| {})
+            .expect("import");
+
+        // 备份到缓存目录，再打成单文件归档（与 iOS 命令一致）。
+        let staging = temp.path().join("staging");
+        fs::create_dir_all(&staging).expect("staging");
+        let summary = state
+            .backup_vault(staging.clone(), &|_| {})
+            .expect("backup");
+        let backup_dir = PathBuf::from(&summary.destination);
+        let archive_path = temp.path().join("Haven-test.havenbak");
+        let mut file = std::fs::File::create(&archive_path).expect("create archive");
+        crate::archive::pack_dir(&backup_dir, &mut file).expect("pack");
+        drop(file);
+
+        // 错误密码必须被拒绝。
+        let unpack_bad = temp.path().join("unpack-bad");
+        fs::create_dir_all(&unpack_bad).expect("mkdir");
+        let mut handle = std::fs::File::open(&archive_path).expect("open");
+        crate::archive::unpack_to(&mut handle, &unpack_bad).expect("unpack");
+        let wrong = state
+            .verify_backup_password(unpack_bad.clone(), "WrongPassword!1".to_string())
+            .expect_err("错误密码必须被拒绝");
+        assert!(wrong.code.contains("PASSWORD") || wrong.code.contains("DECRYPT"));
+        let _ = fs::remove_dir_all(&unpack_bad);
+
+        // 损坏归档必须被拒绝。
+        let broken = temp.path().join("broken.havenbak");
+        fs::write(&broken, b"not a tar archive at all").expect("write broken");
+        let unpack_broken = temp.path().join("unpack-broken");
+        fs::create_dir_all(&unpack_broken).expect("mkdir");
+        let mut handle = std::fs::File::open(&broken).expect("open");
+        assert!(crate::archive::unpack_to(&mut handle, &unpack_broken).is_err());
+        let _ = fs::remove_dir_all(&unpack_broken);
+
+        // 恢复成功：解包到新位置并复用现有恢复流程。
+        let unpack_ok = temp.path().join("unpack-ok");
+        fs::create_dir_all(&unpack_ok).expect("mkdir");
+        let mut handle = std::fs::File::open(&archive_path).expect("open");
+        crate::archive::unpack_to(&mut handle, &unpack_ok).expect("unpack");
+        state
+            .verify_backup_password(unpack_ok.clone(), PASSWORD.to_string())
+            .expect("密码应通过");
+        let target = temp.path().join("restored");
+        fs::create_dir_all(&target).expect("mkdir target");
+        let restored = state
+            .restore_vault(
+                unpack_ok.clone(),
+                target.clone(),
+                PASSWORD.to_string(),
+                &|_| {},
+            )
+            .expect("restore");
+        assert_eq!(restored.file_count, 1);
+        assert!(PathBuf::from(&restored.destination).is_dir());
+
+        // 现有保险库在失败路径中未被破坏。
+        assert!(vault::metadata_path(&vault_dir).is_file());
     }
 
     /// 元数据缺失：读取失败必须失败关闭，不能当作空保险库继续。

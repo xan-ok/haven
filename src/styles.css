@@ -2386,6 +2386,40 @@ button {
  * 仅在窄屏生效（桌面窗口最小宽度 860px，不会命中），macOS 界面保持不变。
  */
 
+/* 进入后台/任务切换时的隐私遮罩：覆盖整个界面，避免预览暴露保险库内容。 */
+.haven-privacy-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(180deg, var(--haven-bg-top), var(--haven-bg-bottom));
+  padding: calc(env(safe-area-inset-top) + 24px) 24px
+    calc(env(safe-area-inset-bottom) + 24px);
+}
+
+.haven-privacy-cover__inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.haven-privacy-cover__title {
+  margin: 4px 0 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.haven-privacy-cover__hint {
+  margin: 0;
+  font-size: 13px;
+  opacity: 0.7;
+}
+
 @media (max-width: 560px) {
   .haven-screen {
     padding: calc(env(safe-area-inset-top) + 14px) 14px

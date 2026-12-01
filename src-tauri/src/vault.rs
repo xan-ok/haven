@@ -614,6 +614,11 @@ fn create_dir_private(path: &Path) -> std::io::Result<()> {
     fs::create_dir(path)
 }
 
+/// 以 0600 权限新建文件，已存在时失败（不覆盖）。
+pub(crate) fn create_private_file(path: &Path) -> Result<File, VaultError> {
+    open_private_file(path).map_err(|_| VaultError::disk())
+}
+
 fn open_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

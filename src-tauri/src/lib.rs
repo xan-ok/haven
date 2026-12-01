@@ -1,3 +1,4 @@
+mod archive;
 mod backup;
 mod export_staging;
 mod export_txn;
@@ -65,7 +66,191 @@ fn cleanup_picked_copies(app: &tauri::AppHandle, paths: &[String]) {
     cleanup_copies_inside(paths, &roots);
 }
 
-/// 只删除位于沙盒根目录内的副本；用户原始文件不在这些目录下，不会被删除。
+/// 移动端导出结果：文件已解密写入应用沙盒，交给系统导出面板后需删除。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MobileExportFile {
+    path: String,
+    name: String,
+    size: u64,
+}
+
+/// 生成不与已有文件冲突的文件名。
+fn unique_name(dir: &std::path::Path, name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|ch| {
+            if ch == '/' || ch == '\\' || ch == ':' {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let candidate = if safe.trim().is_empty() {
+        "haven-export".to_string()
+    } else {
+        safe
+    };
+    if !dir.join(&candidate).exists() {
+        return candidate;
+    }
+    let (stem, ext) = match candidate.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (candidate.clone(), String::new()),
+    };
+    for index in 1..1000 {
+        let next = format!("{stem} ({index}){ext}");
+        if !dir.join(&next).exists() {
+            return next;
+        }
+    }
+    format!(
+        "{stem}-{}{ext}",
+        vault::random_suffix().unwrap_or_else(|_| "copy".to_string())
+    )
+}
+
+/// 把保险库中的单个文件解密到应用 `Documents` 目录，供系统「存储到文件」导出。
+///
+/// 只用于移动端：iOS 无法在用户选定位置旁创建同卷暂存目录，因此改由系统导出面板
+/// 复制沙盒内的文件。调用方导出结束（含取消）后必须调用 `discard_mobile_export`。
+#[tauri::command]
+async fn prepare_mobile_export(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<MobileExportFile, VaultError> {
+    let state = state.inner().clone();
+    let documents = app.path().document_dir().map_err(|_| VaultError::disk())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let index_name = state.file_name_of(&id)?;
+        let name = unique_name(&documents, &index_name);
+        let target = documents.join(&name);
+        let exported = state.export_file_to_path(id, target.clone())?;
+        Ok(MobileExportFile {
+            path: target.to_string_lossy().into_owned(),
+            name,
+            size: exported.size,
+        })
+    })
+    .await
+    .map_err(|_| VaultError::internal())?
+}
+
+/// 删除 `prepare_mobile_export` 产生的沙盒副本；只允许删除 `Documents` 内的文件。
+#[tauri::command]
+fn discard_mobile_export(app: tauri::AppHandle, path: String) -> Result<(), VaultError> {
+    let documents = app.path().document_dir().map_err(|_| VaultError::disk())?;
+    let target = PathBuf::from(&path);
+    if !target.starts_with(&documents) {
+        return Err(VaultError::new(
+            "EXPORT_PATH_REJECTED",
+            "导出路径不在应用沙盒内，已拒绝删除。",
+        ));
+    }
+    let _ = std::fs::remove_file(&target);
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupArchive {
+    path: String,
+    name: String,
+    size: u64,
+    file_count: u64,
+}
+
+/// 移动端备份：先按现有逻辑复制加密数据到缓存目录，再打成单一归档文件，
+/// 放到 `Documents` 交给系统导出面板。归档内容全是已加密数据，不涉及新加密格式。
+#[tauri::command]
+async fn backup_vault_archive(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<BackupArchive, VaultError> {
+    let state = state.inner().clone();
+    let documents = app.path().document_dir().map_err(|_| VaultError::disk())?;
+    let cache = app.path().app_cache_dir().map_err(|_| VaultError::disk())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let staging = cache.join(format!(
+            "backup-{}",
+            vault::random_suffix().unwrap_or_else(|_| "tmp".to_string())
+        ));
+        std::fs::create_dir_all(&staging).map_err(|_| VaultError::disk())?;
+        let outcome = (|| {
+            let summary = state.backup_vault(staging.clone(), &|_| {})?;
+            let backup_dir = PathBuf::from(&summary.destination);
+            let name = format!("Haven-备份-{}.havenbak", vault::unix_now()?);
+            let target = documents.join(&name);
+            let mut file = vault::create_private_file(&target)?;
+            archive::pack_dir(&backup_dir, &mut file)?;
+            file.sync_all().map_err(|_| VaultError::disk())?;
+            let size = std::fs::metadata(&target)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            Ok(BackupArchive {
+                path: target.to_string_lossy().into_owned(),
+                name,
+                size,
+                file_count: summary.file_count,
+            })
+        })();
+        let _ = std::fs::remove_dir_all(&staging);
+        outcome
+    })
+    .await
+    .map_err(|_| VaultError::internal())?
+}
+
+/// 移动端恢复：解包归档 → 校验主密码 → 复用现有恢复流程写入新位置。
+/// 任何一步失败都不会触碰现有保险库（恢复只写目标目录，且校验先于写入）。
+///
+/// 移动端现有保险库固定在应用数据目录下的 `我的保险库`，直接恢复到该目录必然
+/// 因同名目录已存在而失败。因此恢复写入一个新的独立父目录，成功后由界面切换
+/// 到该保险库；原保险库与原备份都保持不变。
+#[tauri::command]
+async fn restore_vault_archive(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    archive_path: String,
+    password: String,
+) -> Result<RestoreSummary, VaultError> {
+    let state = state.inner().clone();
+    let app_data = app.path().app_data_dir().map_err(|_| VaultError::disk())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = PathBuf::from(&archive_path);
+        let mut file = std::fs::File::open(&source).map_err(|_| VaultError::disk())?;
+        let unpack_dir = app_data.join(format!(
+            ".restore-{}",
+            vault::random_suffix().unwrap_or_else(|_| "tmp".to_string())
+        ));
+        std::fs::create_dir_all(&unpack_dir).map_err(|_| VaultError::disk())?;
+        let outcome = (|| {
+            archive::unpack_to(&mut file, &unpack_dir)?;
+            state.verify_backup_password(unpack_dir.clone(), password.clone())?;
+            let target_parent = app_data.join(format!(
+                "Restored-{}-{}",
+                vault::unix_now()?,
+                vault::random_suffix().unwrap_or_else(|_| "tmp".to_string())
+            ));
+            std::fs::create_dir(&target_parent).map_err(|_| VaultError::disk())?;
+            let result =
+                state.restore_vault(unpack_dir.clone(), target_parent.clone(), password, &|_| {});
+            if result.is_err() {
+                // 恢复事务自身不会留下半成品；这里只清理为本次恢复新建的空父目录。
+                let _ = std::fs::remove_dir_all(&target_parent);
+            }
+            result
+        })();
+        let _ = std::fs::remove_dir_all(&unpack_dir);
+        outcome
+    })
+    .await
+    .map_err(|_| VaultError::internal())?
+}
+
+/// 移动端导入前清理：只删除位于沙盒根目录内的副本；用户原始文件不在这些目录下，不会被删除。
 #[cfg(mobile)]
 fn cleanup_copies_inside(paths: &[String], roots: &[PathBuf]) {
     for raw in paths {
@@ -520,6 +705,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             vault_status,
             platform_info,
+            prepare_mobile_export,
+            discard_mobile_export,
+            backup_vault_archive,
+            restore_vault_archive,
             create_vault,
             open_vault,
             unlock_vault,
