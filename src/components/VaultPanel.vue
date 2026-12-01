@@ -48,6 +48,7 @@ import {
   deleteFile,
   deleteFolder,
   exportFile,
+  getPlatformInfo,
   importFiles,
   isTauri,
   listFiles,
@@ -131,6 +132,7 @@ const browseState = ref({
   isFiltering: false,
 });
 const importing = ref(false);
+const mobile = ref(false);
 const dropState = ref({ active: false, count: 0 });
 const viewMode = ref("list");
 const thumbnailState = ref({});
@@ -1497,6 +1499,8 @@ onMounted(async () => {
   unlistenDrop = await onFileDrop(handleFileDrag);
   unlistenBackup = await onBackupProgress(handleBackupProgress);
   unlistenRestore = await onRestoreProgress(handleRestoreProgress);
+  // iOS 系统文件选择器不支持选择文件夹，移动端只保留多选文件导入。
+  mobile.value = Boolean((await getPlatformInfo()).mobile);
   await refresh({ silent: true });
 });
 
@@ -1710,7 +1714,7 @@ onBeforeUnmount(() => {
     <div v-else-if="files.length === 0" class="haven-empty">
       <p class="haven-empty__title">保险库里还没有文件</p>
       <p class="haven-empty__text">
-        点击「导入文件」选择文件，或用「导入文件夹」递归导入其中的普通文件。
+        点击「导入文件」选择文件<template v-if="!mobile">，或用「导入文件夹」递归导入其中的普通文件</template>。
         <br />
         原文件会保留在原来的位置，不会被自动删除。
       </p>
@@ -2206,6 +2210,7 @@ onBeforeUnmount(() => {
           导入文件
         </n-button>
         <n-button
+          v-if="!mobile"
           size="large"
           secondary
           :loading="importing"

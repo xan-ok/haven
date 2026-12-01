@@ -15,6 +15,7 @@ use file_store::{
     DeletedFile, ExportedFile, FileListItem, FolderItem, ImportSummary, VerifyReport,
 };
 use restore::RestoreSummary;
+use serde::Serialize;
 use session::{AppState, ExitPhase, VaultStatus};
 use tauri::{Emitter, Manager};
 use theme_store::ThemeError;
@@ -28,6 +29,55 @@ const RESTORE_PROGRESS_EVENT: &str = "haven://restore-progress";
 fn vault_status(state: tauri::State<'_, AppState>) -> VaultStatus {
     state.status()
 }
+
+/// 平台能力信息。移动端没有可用的目录选择器，前端据此改用应用沙盒路径。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformInfo {
+    mobile: bool,
+    os: &'static str,
+    app_data_dir: String,
+    document_dir: String,
+}
+
+#[tauri::command]
+fn platform_info(app: tauri::AppHandle) -> Result<PlatformInfo, VaultError> {
+    let app_data_dir = app.path().app_data_dir().map_err(|_| VaultError::disk())?;
+    let document_dir = app.path().document_dir().map_err(|_| VaultError::disk())?;
+    Ok(PlatformInfo {
+        mobile: cfg!(mobile),
+        os: std::env::consts::OS,
+        app_data_dir: app_data_dir.to_string_lossy().into_owned(),
+        document_dir: document_dir.to_string_lossy().into_owned(),
+    })
+}
+
+/// iOS 文件选择器以 `asCopy` 方式把所选文件复制进应用沙盒临时目录。
+///
+/// 导入结束后清理这些副本，避免明文副本长期驻留。只删除位于自身沙盒临时目录
+/// 或 `Documents/Inbox` 内的路径，用户原始文件不会被触碰。桌面端不做任何删除。
+#[cfg(mobile)]
+fn cleanup_picked_copies(app: &tauri::AppHandle, paths: &[String]) {
+    let mut roots = vec![std::env::temp_dir()];
+    if let Ok(documents) = app.path().document_dir() {
+        roots.push(documents.join("Inbox"));
+    }
+    cleanup_copies_inside(paths, &roots);
+}
+
+/// 只删除位于沙盒根目录内的副本；用户原始文件不在这些目录下，不会被删除。
+#[cfg(mobile)]
+fn cleanup_copies_inside(paths: &[String], roots: &[PathBuf]) {
+    for raw in paths {
+        let path = std::path::Path::new(raw);
+        if roots.iter().any(|root| path.starts_with(root)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn cleanup_picked_copies(_app: &tauri::AppHandle, _paths: &[String]) {}
 
 #[tauri::command]
 async fn create_vault(
@@ -76,14 +126,19 @@ async fn import_files(
     paths: Vec<String>,
 ) -> Result<ImportSummary, VaultError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let cleanup_handle = app.clone();
+    let cleanup_paths = paths.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         state.import_files(paths, &|progress| {
             // 事件只包含当前文件名与阶段，用于真实进度展示，不写入日志。
             let _ = app.emit(IMPORT_PROGRESS_EVENT, progress);
         })
     })
     .await
-    .map_err(|_| VaultError::internal())?
+    .map_err(|_| VaultError::internal())?;
+    // 成功、失败与取消都清理选择器产生的沙盒副本；桌面端为空操作。
+    cleanup_picked_copies(&cleanup_handle, &cleanup_paths);
+    result
 }
 
 #[tauri::command]
@@ -464,6 +519,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             vault_status,
+            platform_info,
             create_vault,
             open_vault,
             unlock_vault,
@@ -533,4 +589,35 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+/// 移动端清理逻辑的单元测试：只允许删除沙盒根目录内的副本。
+#[cfg(all(test, mobile))]
+mod mobile_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_removes_only_copies_inside_sandbox_roots() {
+        let base = std::env::temp_dir().join(format!("haven-cleanup-{}", std::process::id()));
+        let root = base.join("sandbox-tmp");
+        let other = base.join("user-originals");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+
+        let copy = root.join("picked.txt");
+        let original = other.join("original.txt");
+        std::fs::write(&copy, b"copied plaintext").expect("write copy");
+        std::fs::write(&original, b"user file").expect("write original");
+
+        let paths = vec![
+            copy.to_string_lossy().into_owned(),
+            original.to_string_lossy().into_owned(),
+        ];
+        cleanup_copies_inside(&paths, &[root.clone()]);
+
+        assert!(!copy.exists(), "沙盒内的副本应被删除");
+        assert!(original.exists(), "沙盒外的用户文件不得删除");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

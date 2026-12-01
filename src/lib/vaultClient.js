@@ -45,6 +45,24 @@ export function getVaultStatus() {
   return vaultCommand("vault_status");
 }
 
+let platformInfoPromise = null;
+
+/**
+ * 平台能力信息：是否移动端、应用沙盒目录。
+ * 移动端没有可用的目录选择器，界面据此切换为沙盒固定路径。
+ */
+export function getPlatformInfo() {
+  if (!platformInfoPromise) {
+    platformInfoPromise = vaultCommand("platform_info").catch(() => ({
+      mobile: false,
+      os: "web",
+      appDataDir: "",
+      documentDir: "",
+    }));
+  }
+  return platformInfoPromise;
+}
+
 export function createVault(parentDir, password) {
   return vaultCommand("create_vault", { parentDir, password });
 }

@@ -1,7 +1,12 @@
 <script setup>
-import { computed, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { NButton, NCheckbox, NInput } from "naive-ui";
-import { chooseDirectory, createVault, normalizeError } from "../lib/vaultClient.js";
+import {
+  chooseDirectory,
+  createVault,
+  getPlatformInfo,
+  normalizeError,
+} from "../lib/vaultClient.js";
 import {
   PASSWORD_MAX_CHARS,
   PASSWORD_MIN_CHARS,
@@ -13,6 +18,7 @@ import {
 const emit = defineEmits(["created", "cancel"]);
 
 const parentDir = ref("");
+const mobile = ref(false);
 const password = ref("");
 const confirm = ref("");
 const acknowledged = ref(false);
@@ -60,6 +66,15 @@ async function pickDirectory() {
   }
 }
 
+// 移动端没有可用的目录选择器，保险库固定创建在应用沙盒内。
+onMounted(async () => {
+  const info = await getPlatformInfo();
+  if (info.mobile && info.appDataDir) {
+    mobile.value = true;
+    parentDir.value = info.appDataDir;
+  }
+});
+
 async function submit() {
   if (!canSubmit.value) return;
   submitting.value = true;
@@ -87,13 +102,16 @@ async function submit() {
 
     <div class="haven-field">
       <span class="haven-label">存放位置</span>
-      <div class="haven-actions__row" style="justify-content: flex-start">
+      <div v-if="!mobile" class="haven-actions__row" style="justify-content: flex-start">
         <n-button size="small" secondary :disabled="submitting" @click="pickDirectory">
           选择位置
         </n-button>
         <span class="haven-help">{{ parentDir ? "将在此处创建「我的保险库」" : "尚未选择位置" }}</span>
       </div>
-      <p v-if="parentDir" class="haven-path">{{ parentDir }}</p>
+      <p v-else class="haven-help">
+        移动端保险库固定创建在应用沙盒内，无需选择位置。
+      </p>
+      <p v-if="parentDir && !mobile" class="haven-path">{{ parentDir }}</p>
     </div>
 
     <div class="haven-field">
