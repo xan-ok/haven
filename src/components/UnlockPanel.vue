@@ -4,6 +4,7 @@ import { NButton, NInput } from "naive-ui";
 import { formatFileSize } from "../lib/fileFormat.js";
 import {
   chooseDirectory,
+  getPlatformInfo,
   normalizeError,
   onRestoreProgress,
   openVault,
@@ -27,6 +28,7 @@ const UNAVAILABLE_CODES = new Set([
 
 const password = ref("");
 const submitting = ref(false);
+const mobile = ref(false);
 const slow = ref(false);
 const error = ref("");
 const passwordInput = ref(null);
@@ -199,6 +201,8 @@ async function submit() {
 
 onMounted(async () => {
   unlistenRestore = await onRestoreProgress(handleRestoreProgress);
+  // 移动端没有可用的目录选择器，隐藏「打开其他保险库」与「从备份恢复」。
+  mobile.value = Boolean((await getPlatformInfo()).mobile);
 });
 
 onBeforeUnmount(() => {
@@ -287,6 +291,7 @@ onBeforeUnmount(() => {
     <div class="haven-actions">
       <div class="haven-actions__row">
         <n-button
+          v-if="!mobile"
           quaternary
           size="large"
           :disabled="submitting || restoreRunning"
@@ -295,6 +300,7 @@ onBeforeUnmount(() => {
           打开其他保险库
         </n-button>
         <n-button
+          v-if="!mobile"
           quaternary
           size="large"
           :disabled="submitting || restoreRunning || restoreVerifying"

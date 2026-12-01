@@ -1757,6 +1757,7 @@ onBeforeUnmount(() => {
               <span class="haven-folder__count">{{ folderCounts[folder.id] || 0 }}</span>
             </button>
             <button
+              v-if="!mobile"
               type="button"
               class="haven-folder__action"
               :disabled="
@@ -1884,7 +1885,7 @@ onBeforeUnmount(() => {
           {{ selectionState.count > 0 ? `已选择 ${selectionState.count} 个文件` : "未选择文件" }}
         </span>
         <n-button
-          v-if="selectionState.count > 0"
+          v-if="selectionState.count > 0 && !mobile"
           size="tiny"
           type="primary"
           secondary
@@ -1996,6 +1997,7 @@ onBeforeUnmount(() => {
                 </svg>
               </button>
               <button
+                v-if="!mobile"
                 type="button"
                 class="haven-file__export"
                 :disabled="
@@ -2144,6 +2146,7 @@ onBeforeUnmount(() => {
                 移动
               </button>
               <button
+                v-if="!mobile"
                 type="button"
                 class="haven-grid-card__action"
                 :disabled="
@@ -2229,6 +2232,7 @@ onBeforeUnmount(() => {
           校验完整性
         </n-button>
         <n-button
+          v-if="!mobile"
           quaternary
           size="large"
           :loading="backupState.status === 'running'"
@@ -2238,6 +2242,7 @@ onBeforeUnmount(() => {
           备份保险库
         </n-button>
         <n-button
+          v-if="!mobile"
           quaternary
           size="large"
           :loading="restoreState.status === 'running'"

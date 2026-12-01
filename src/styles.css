@@ -2381,3 +2381,97 @@ button {
     justify-content: flex-end;
   }
 }
+
+/* ---------- iPhone 移动端适配 ----------
+ * 仅在窄屏生效（桌面窗口最小宽度 860px，不会命中），macOS 界面保持不变。
+ */
+
+@media (max-width: 560px) {
+  .haven-screen {
+    padding: calc(env(safe-area-inset-top) + 14px) 14px
+      calc(env(safe-area-inset-bottom) + 14px);
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .haven-screen__content {
+    margin-block: 0;
+    padding-bottom: 6px;
+  }
+
+  .haven-appearance {
+    top: calc(env(safe-area-inset-top) + 10px);
+    right: 14px;
+  }
+
+  .haven-card {
+    max-width: none;
+    padding: 26px 18px 22px;
+    border-radius: 18px;
+  }
+
+  /* 已解锁面板：改为整屏纵向流式布局，避免被 Home Indicator 遮挡 */
+  .haven-card--vault {
+    height: auto;
+    max-width: none;
+    min-height: calc(
+      100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 28px
+    );
+    padding: 14px 14px 12px;
+    border-radius: 18px;
+  }
+
+  .haven-card--vault .haven-section-title {
+    font-size: 20px;
+  }
+
+  /* 触控目标不小于 44pt 的视觉高度 */
+  .haven-link-button,
+  .haven-folder__action,
+  .haven-file__action,
+  .haven-file__export,
+  .haven-grid-card__action {
+    min-height: 36px;
+    padding: 7px 11px;
+  }
+
+  .haven-actions__row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .haven-actions__row > .n-button,
+  .haven-actions__row > button {
+    width: 100%;
+  }
+
+  .haven-toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .haven-toolbar__search {
+    flex: 1 1 100%;
+  }
+
+  /* 避免 iOS 聚焦输入框时自动放大页面 */
+  .n-input .n-input__input-el,
+  .n-input .n-input__textarea-el {
+    font-size: 16px;
+  }
+
+  .haven-title {
+    font-size: clamp(38px, 12vw, 52px);
+  }
+
+  .haven-path {
+    word-break: break-all;
+  }
+
+  .haven-footer {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+}

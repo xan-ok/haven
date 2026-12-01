@@ -7,6 +7,7 @@ import VaultPanel from "../components/VaultPanel.vue";
 import ThemeCenter from "../theme/ThemeCenter.vue";
 import {
   chooseDirectory,
+  getPlatformInfo,
   getVaultStatus,
   isTauri,
   lockVault,
@@ -31,6 +32,7 @@ const status = ref(null);
 const unavailableMessage = ref("");
 const opening = ref(false);
 const themeCenterOpen = ref(false);
+const mobile = ref(false);
 
 const vaultName = computed(() => status.value?.vaultName || "我的保险库");
 const vaultPath = computed(() => status.value?.vaultPath || "");
@@ -164,6 +166,8 @@ onMounted(async () => {
     window.addEventListener(name, onActivity, { passive: true })
   );
   idleTimer = window.setInterval(checkIdle, IDLE_CHECK_MS);
+  // 移动端无法选择外部目录，隐藏「打开已有保险库 / 重新选择位置」。
+  mobile.value = Boolean((await getPlatformInfo()).mobile);
   await refreshStatus();
 });
 
@@ -267,7 +271,13 @@ onBeforeUnmount(() => {
       <div class="haven-actions">
         <div class="haven-actions__row">
           <n-button type="primary" size="large" @click="startCreate">创建新保险库</n-button>
-          <n-button quaternary size="large" :loading="opening" @click="handleOpenExisting">
+          <n-button
+            v-if="!mobile"
+            quaternary
+            size="large"
+            :loading="opening"
+            @click="handleOpenExisting"
+          >
             重新选择位置
           </n-button>
           <n-button size="large" @click="refreshStatus">重试</n-button>
@@ -305,7 +315,13 @@ onBeforeUnmount(() => {
       <div class="haven-actions">
         <div class="haven-actions__row">
           <n-button type="primary" size="large" @click="startCreate">创建保险库</n-button>
-          <n-button size="large" quaternary :loading="opening" @click="handleOpenExisting">
+          <n-button
+            v-if="!mobile"
+            size="large"
+            quaternary
+            :loading="opening"
+            @click="handleOpenExisting"
+          >
             打开已有保险库
           </n-button>
         </div>
