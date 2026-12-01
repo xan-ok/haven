@@ -385,6 +385,8 @@ fn theme_set_active(app: tauri::AppHandle, id: Option<String>) -> Result<(), The
 
 /// 安装显式菜单：macOS 默认菜单的“退出”项会直接终止进程，绕过退出状态机。
 /// 这里用自定义菜单项接管 ⌘Q，使其与关闭窗口共用同一套幂等退出流程。
+/// iOS/Android 没有应用菜单概念，该函数仅在桌面端编译。
+#[cfg(desktop)]
 fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 
@@ -424,17 +426,21 @@ fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .on_menu_event(|app, event| {
-            if event.id() == "haven-quit" {
-                let state = app.state::<AppState>();
-                if state.exit_phase() == ExitPhase::Running {
-                    let handle = app.clone();
-                    state.begin_exit(Duration::from_secs(2), move || handle.exit(0));
-                }
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+
+    // 桌面端接管自定义「退出 Haven」菜单项；移动端没有菜单栏。
+    #[cfg(desktop)]
+    let builder = builder.on_menu_event(|app, event| {
+        if event.id() == "haven-quit" {
+            let state = app.state::<AppState>();
+            if state.exit_phase() == ExitPhase::Running {
+                let handle = app.clone();
+                state.begin_exit(Duration::from_secs(2), move || handle.exit(0));
             }
-        })
+        }
+    });
+
+    builder
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -450,6 +456,7 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&app_cache_dir);
             let state = AppState::bootstrap(config_dir.join(session::CONFIG_FILE), app_cache_dir);
             app.manage(state.clone());
+            #[cfg(desktop)]
             install_menu(app.handle())?;
             // 启动恢复在后台执行，不阻塞窗口显示；进度不可取消，失败静默。
             std::thread::spawn(move || state.recover_exports());
