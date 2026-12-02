@@ -3,6 +3,7 @@ mod backup;
 mod export_staging;
 mod export_txn;
 mod file_store;
+mod ios_privacy;
 mod mobile_export;
 mod restore;
 mod session;
@@ -318,6 +319,55 @@ async fn lock_vault(state: tauri::State<'_, AppState>) -> Result<VaultStatus, Va
     tauri::async_runtime::spawn_blocking(move || state.lock())
         .await
         .map_err(|_| VaultError::internal())?
+}
+
+/// 前端已经呈现非解锁页面后，才允许移除 iOS 原生遮罩。
+/// 再次完成 Rust 锁定；若等待期间发生新的 Suspended，代际校验会拒绝移除。
+#[tauri::command]
+async fn dismiss_mobile_privacy_cover(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    expected: u64,
+) -> Result<bool, VaultError> {
+    let state = state.inner().clone();
+    let status = tauri::async_runtime::spawn_blocking(move || state.lock())
+        .await
+        .map_err(|_| VaultError::internal())??;
+    if status.state == "unlocked" {
+        return Err(VaultError::internal());
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let _ = sender.send(ios_privacy::dismiss_if_current(expected));
+        })
+        .map_err(|_| VaultError::internal())?;
+        tauri::async_runtime::spawn_blocking(move || receiver.recv())
+            .await
+            .map_err(|_| VaultError::internal())?
+            .map_err(|_| VaultError::internal())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app, expected);
+        Ok(true)
+    }
+}
+
+/// Web visibilitychange 回退路径在恢复开始时获取当前原生代际。
+#[tauri::command]
+fn mobile_privacy_generation() -> u64 {
+    #[cfg(target_os = "ios")]
+    {
+        ios_privacy::generation()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        0
+    }
 }
 
 #[tauri::command]
@@ -706,6 +756,20 @@ pub fn run() {
                 )?;
             }
 
+            // 原生保护是 iOS 启动前提；任一安装或注册失败都必须失败关闭。
+            #[cfg(target_os = "ios")]
+            {
+                if !ios_privacy::install(app.handle()) {
+                    return Err("native privacy lifecycle unavailable".into());
+                }
+                let webview = app
+                    .get_webview_window("main")
+                    .ok_or("native privacy webview unavailable")?;
+                webview
+                    .with_webview(|platform| ios_privacy::register_webview(&platform))
+                    .map_err(|_| "native privacy webview registration failed")?;
+            }
+
             // 移动端启动时补偿上次异常终止遗留的导出明文；只处理专用目录。
             #[cfg(mobile)]
             match app.path().document_dir() {
@@ -735,6 +799,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             vault_status,
             platform_info,
+            dismiss_mobile_privacy_cover,
+            mobile_privacy_generation,
             prepare_mobile_export,
             discard_mobile_export,
             backup_vault_archive,

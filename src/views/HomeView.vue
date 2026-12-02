@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { NButton, useMessage } from "naive-ui";
 import CreateVaultPanel from "../components/CreateVaultPanel.vue";
 import UnlockPanel from "../components/UnlockPanel.vue";
@@ -7,11 +7,14 @@ import VaultPanel from "../components/VaultPanel.vue";
 import ThemeCenter from "../theme/ThemeCenter.vue";
 import {
   chooseDirectory,
+  dismissMobilePrivacyCover,
   getPlatformInfo,
   getVaultStatus,
+  mobilePrivacyGeneration,
   isTauri,
   lockVault,
   normalizeError,
+  onMobileResumed,
   openVault,
 } from "../lib/vaultClient.js";
 
@@ -41,6 +44,9 @@ const vaultPath = computed(() => status.value?.vaultPath || "");
 
 let idleTimer = null;
 let lastActivity = Date.now();
+let lifecycleGeneration = 0;
+let unlistenMobileResume = null;
+let resumeRetryTimer = null;
 
 function resetIdle() {
   lastActivity = Date.now();
@@ -87,15 +93,89 @@ async function refreshStatus() {
   }
 }
 
+function scheduleMobileForegroundRetry(generation, resumeGeneration, nativeEvent) {
+  // 旧流程不得占用当前流程唯一的重试定时器。
+  if (generation !== lifecycleGeneration || resumeRetryTimer !== null) return;
+  resumeRetryTimer = window.setTimeout(() => {
+    resumeRetryTimer = null;
+    if (generation === lifecycleGeneration) {
+      void handleMobileForeground(resumeGeneration, nativeEvent);
+    }
+  }, 300);
+}
+
+/** 前台恢复：先锁定并渲染非解锁页，再请求后端校验代际并移除原生遮罩。 */
+async function handleMobileForeground(nativeGeneration = null, nativeEvent = false) {
+  // 原生事件本身就是移动平台证据，不受平台信息探测失败影响。
+  if (nativeEvent) mobile.value = true;
+  if (!mobile.value || !isTauri()) return;
+  if (resumeRetryTimer !== null) {
+    window.clearTimeout(resumeRetryTimer);
+    resumeRetryTimer = null;
+  }
+  const generation = ++lifecycleGeneration;
+  let resumeGeneration = nativeGeneration;
+  privacyCover.value = true;
+  try {
+    if (typeof resumeGeneration !== "number") {
+      resumeGeneration = await mobilePrivacyGeneration();
+    }
+    if (
+      generation !== lifecycleGeneration ||
+      (!nativeEvent && document.visibilityState === "hidden")
+    )
+      return;
+    applyStatus(await lockVault());
+    await refreshStatus();
+    if (
+      generation !== lifecycleGeneration ||
+      (!nativeEvent && document.visibilityState === "hidden")
+    )
+      return;
+    // 状态异常时保留两层遮罩，稍后重试，不在已解锁界面上继续移除流程。
+    if (status.value?.state === "unlocked") {
+      scheduleMobileForegroundRetry(generation, resumeGeneration, nativeEvent);
+      return;
+    }
+    await nextTick();
+    // nextTick 只提交 Vue DOM；再等待两帧，确保锁定页和 Web 遮罩已参与绘制。
+    await new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+    if (
+      generation !== lifecycleGeneration ||
+      (!nativeEvent && document.visibilityState === "hidden")
+    )
+      return;
+    const removed = await dismissMobilePrivacyCover(resumeGeneration);
+    if (
+      removed &&
+      generation === lifecycleGeneration &&
+      (nativeEvent || document.visibilityState !== "hidden")
+    ) {
+      privacyCover.value = false;
+    }
+  } catch {
+    // 锁定或状态确认失败时继续遮挡并低频重试；重试不得认领更新的原生代际。
+    // 尚未取得代际时保持双层遮罩，等待下一次原生生命周期事件，不自动重新读取。
+    if (typeof resumeGeneration === "number") {
+      scheduleMobileForegroundRetry(generation, resumeGeneration, nativeEvent);
+    }
+  }
+}
+
 /**
- * 移动端生命周期保护：
- * - 进入后台/锁屏：立即盖上遮罩并锁定保险库（主密钥由后端 zeroize）；
- * - 回到前台：再次确认已锁定，确认后才移除遮罩，等价于重新要求输入主密码。
- * 不依赖应用被系统终止时的回调——进程被杀时主密钥随内存一起消失。
+ * 移动端生命周期保护：原生 Suspended 已先覆盖 UIKit；这里保留 Web 遮罩与锁定作为
+ * 第二层保护。进程被系统终止时主密钥随内存消失，不依赖终止回调。
  */
 async function handleVisibilityChange() {
   if (!mobile.value || !isTauri()) return;
   if (document.visibilityState === "hidden") {
+    lifecycleGeneration += 1;
+    if (resumeRetryTimer !== null) {
+      window.clearTimeout(resumeRetryTimer);
+      resumeRetryTimer = null;
+    }
     privacyCover.value = true;
     try {
       await lockVault();
@@ -104,13 +184,7 @@ async function handleVisibilityChange() {
     }
     return;
   }
-  try {
-    await lockVault();
-  } catch {
-    // 已锁定会返回可忽略的错误。
-  }
-  await refreshStatus();
-  privacyCover.value = false;
+  await handleMobileForeground();
 }
 
 async function handleOpenExisting() {
@@ -196,13 +270,22 @@ onMounted(async () => {
   idleTimer = window.setInterval(checkIdle, IDLE_CHECK_MS);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   // 移动端无法选择外部目录，隐藏「打开已有保险库 / 重新选择位置」。
-  mobile.value = Boolean((await getPlatformInfo()).mobile);
+  mobile.value = mobile.value || Boolean((await getPlatformInfo()).mobile);
+  unlistenMobileResume = await onMobileResumed((event) => {
+    void handleMobileForeground(event.payload, true);
+  });
   await refreshStatus();
+  // 初始化期间若已经完成前后台切换，也通过当前代际做一次恢复补偿。
+  if (mobile.value) await handleMobileForeground();
 });
 
 onBeforeUnmount(() => {
   ACTIVITY_EVENTS.forEach((name) => window.removeEventListener(name, onActivity));
   document.removeEventListener("visibilitychange", handleVisibilityChange);
+  if (typeof unlistenMobileResume === "function") unlistenMobileResume();
+  unlistenMobileResume = null;
+  if (resumeRetryTimer !== null) window.clearTimeout(resumeRetryTimer);
+  resumeRetryTimer = null;
   if (idleTimer !== null) window.clearInterval(idleTimer);
 });
 </script>

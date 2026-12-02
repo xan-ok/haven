@@ -9,6 +9,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 export const IMPORT_PROGRESS_EVENT = "haven://import-progress";
 export const BACKUP_PROGRESS_EVENT = "haven://backup-progress";
 export const RESTORE_PROGRESS_EVENT = "haven://restore-progress";
+export const MOBILE_RESUMED_EVENT = "haven://mobile-resumed";
 
 /** 是否运行在 Tauri 桌面壳中。浏览器预览时不得伪造保险库能力。 */
 export function isTauri() {
@@ -165,6 +166,22 @@ export function prepareMobileExport(id) {
 /** 移动端导出（第三步）：按操作 ID 删除专用目录内的沙盒副本。 */
 export function discardMobileExport(operationId) {
   return vaultCommand("discard_mobile_export", { operationId });
+}
+
+/** 前台锁屏已渲染后请求移除原生遮罩；后端返回是否实际移除。 */
+export function dismissMobilePrivacyCover(expected) {
+  return vaultCommand("dismiss_mobile_privacy_cover", { expected });
+}
+
+/** Web 可见性回退路径获取当前原生代际，不能由旧请求自行认领新代际。 */
+export function mobilePrivacyGeneration() {
+  return vaultCommand("mobile_privacy_generation");
+}
+
+/** 原生 Resumed 只触发恢复流程，不会直接移除遮罩。 */
+export async function onMobileResumed(handler) {
+  if (!isTauri()) return () => {};
+  return listen(MOBILE_RESUMED_EVENT, handler);
 }
 
 /** 移动端备份：返回 { operationId, name, dialogPath, size, fileCount }。 */
