@@ -3,10 +3,11 @@
 //! 设计说明：
 //! - 归档内只存放**已经加密**的保险库数据（`vault.json`、`index.hvn`、`files/**`），
 //!   不做任何加解密，也不引入新的加密格式；安全强度等同保险库本身。
-//! - 只支持普通文件与目录，忽略符号链接、设备文件等，避免解包越界。
-//! - 解包严格拒绝绝对路径与 `..` 组件，防止路径穿越。
+//! - 只接受普通文件与目录，拒绝链接、设备文件等未知类型，避免解包越界。
+//! - 解包严格拒绝绝对路径、`..` 组件与规范化后的重复路径，并限制资源消耗。
 //! - 不依赖第三方 crate，避免为移动端引入额外依赖。
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -16,13 +17,33 @@ use crate::vault::VaultError;
 const BLOCK: usize = 512;
 const NAME_LEN: usize = 100;
 const PREFIX_LEN: usize = 155;
+// 只用于阻止异常归档在恢复前耗尽资源；上限不进入归档格式或保险库元数据。
+const MAX_ENTRIES: u64 = 100_000;
+const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024 * 1024;
 
 fn archive_invalid() -> VaultError {
     VaultError::new("ARCHIVE_INVALID", "备份归档已损坏或格式不受支持。")
 }
 
+fn archive_limit() -> VaultError {
+    VaultError::new("ARCHIVE_LIMIT", "备份归档超出支持的数量或大小限制。")
+}
+
 fn archive_io() -> VaultError {
     VaultError::new("ARCHIVE_IO", "读写备份归档失败，请重试。")
+}
+
+fn account_file_size(total_size: &mut u64, size: u64) -> Result<(), VaultError> {
+    let next_total = total_size.checked_add(size).ok_or_else(archive_limit)?;
+    if next_total > MAX_TOTAL_SIZE {
+        return Err(archive_limit());
+    }
+    if size > MAX_FILE_SIZE {
+        return Err(archive_limit());
+    }
+    *total_size = next_total;
+    Ok(())
 }
 
 fn octal(value: u64, width: usize) -> Vec<u8> {
@@ -188,6 +209,9 @@ fn safe_relative(name: &str) -> Option<PathBuf> {
 /// 解包到 `dest`（必须已存在且为空）。返回解出的文件数。
 pub fn unpack_to(input: &mut impl Read, dest: &Path) -> Result<u64, VaultError> {
     let mut files = 0u64;
+    let mut entries = 0u64;
+    let mut total_size = 0u64;
+    let mut seen = HashSet::new();
     let mut header = [0u8; BLOCK];
     loop {
         match input.read_exact(&mut header) {
@@ -197,6 +221,10 @@ pub fn unpack_to(input: &mut impl Read, dest: &Path) -> Result<u64, VaultError> 
         }
         if header.iter().all(|byte| *byte == 0) {
             break;
+        }
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(archive_limit());
         }
         let name = {
             let base = cstr(&header[..NAME_LEN]);
@@ -210,16 +238,29 @@ pub fn unpack_to(input: &mut impl Read, dest: &Path) -> Result<u64, VaultError> 
         let size = parse_octal(&header[124..136]).ok_or_else(archive_invalid)?;
         let typeflag = header[156];
         let relative = safe_relative(&name).ok_or_else(archive_invalid)?;
+        // 使用规范化后的相对路径去重，避免 `./a` 与 `a` 等写法静默覆盖。
+        if !seen.insert(relative.clone()) {
+            return Err(archive_invalid());
+        }
         let target = dest.join(&relative);
         match typeflag {
             b'5' => {
+                if size != 0 {
+                    return Err(archive_invalid());
+                }
                 fs::create_dir_all(&target).map_err(|_| archive_io())?;
             }
             b'0' | 0 => {
+                account_file_size(&mut total_size, size)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|_| archive_io())?;
                 }
-                let mut file = File::create(&target).map_err(|_| archive_io())?;
+                // create_new 进一步阻止大小写不敏感文件系统中的同名覆盖。
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .map_err(|_| archive_io())?;
                 let copied =
                     io::copy(&mut input.take(size), &mut file).map_err(|_| archive_io())?;
                 if copied != size {
@@ -229,16 +270,14 @@ pub fn unpack_to(input: &mut impl Read, dest: &Path) -> Result<u64, VaultError> 
                 files += 1;
                 let skip = pad(size as usize);
                 if skip > 0 {
-                    let mut buf = vec![0u8; skip];
-                    input.read_exact(&mut buf).map_err(|_| archive_invalid())?;
+                    let mut buf = [0u8; BLOCK];
+                    input
+                        .read_exact(&mut buf[..skip])
+                        .map_err(|_| archive_invalid())?;
                 }
             }
-            // 其它类型（链接、设备等）不参与备份，跳过数据区。
-            _ => {
-                let skip = size as usize + pad(size as usize);
-                let mut buf = vec![0u8; skip];
-                input.read_exact(&mut buf).map_err(|_| archive_invalid())?;
-            }
+            // 只接受备份实际使用的普通文件与目录，不读取未知类型的数据区。
+            _ => return Err(archive_invalid()),
         }
     }
     if files == 0 {
@@ -260,6 +299,23 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    /// 构造指定类型的合成条目；数据区长度可与声明大小不同，用于验证解包前拒绝。
+    fn push_typed_entry(out: &mut Vec<u8>, name: &str, size: u64, typeflag: u8, data: &[u8]) {
+        let start = out.len();
+        write_header(out, name, size, typeflag == b'5', 0).expect("header");
+        let header = &mut out[start..start + BLOCK];
+        header[156] = typeflag;
+        // 测试可直接声明大文件而不实际分配或写入对应数据。
+        let size_text = format!("{size:012o}");
+        header[124..136].copy_from_slice(size_text.as_bytes());
+        header[148..156].fill(b' ');
+        let checksum: u32 = header.iter().map(|byte| *byte as u32).sum();
+        let text = format!("{:06o}\0 ", checksum);
+        header[148..156].copy_from_slice(text.as_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&vec![0u8; pad(data.len())]);
     }
 
     #[test]
@@ -346,5 +402,66 @@ mod tests {
         let mut buffer = Vec::new();
         assert!(pack_dir(&src, &mut buffer).is_err());
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn rejects_archive_with_too_many_entries() {
+        let mut buffer = Vec::with_capacity((MAX_ENTRIES + 1) as usize * BLOCK);
+        for index in 0..=MAX_ENTRIES {
+            write_header(&mut buffer, &format!("d{index}"), 0, true, 0).expect("header");
+        }
+        let dest = temp_dir("too-many-entries");
+        let err = unpack_to(&mut Cursor::new(buffer), &dest).expect_err("must reject");
+        assert_eq!(err.code, "ARCHIVE_LIMIT");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn rejects_file_larger_than_limit_before_reading_data() {
+        let mut buffer = Vec::new();
+        push_typed_entry(&mut buffer, "large.bin", MAX_FILE_SIZE + 1, b'0', &[]);
+        let dest = temp_dir("large-file");
+        let err = unpack_to(&mut Cursor::new(buffer), &dest).expect_err("must reject");
+        assert_eq!(err.code, "ARCHIVE_LIMIT");
+        assert!(!dest.join("large.bin").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn rejects_total_size_when_each_file_is_within_limit() {
+        let mut total_size = 0;
+        for _ in 0..(MAX_TOTAL_SIZE / MAX_FILE_SIZE) {
+            account_file_size(&mut total_size, MAX_FILE_SIZE).expect("within total limit");
+        }
+        assert_eq!(total_size, MAX_TOTAL_SIZE);
+        let err = account_file_size(&mut total_size, 1).expect_err("must reject");
+        assert_eq!(err.code, "ARCHIVE_LIMIT");
+        assert_eq!(total_size, MAX_TOTAL_SIZE);
+    }
+
+    #[test]
+    fn rejects_duplicate_paths_after_normalization() {
+        let mut buffer = Vec::new();
+        push_typed_entry(&mut buffer, "vault.json", 1, b'0', b"a");
+        push_typed_entry(&mut buffer, "./vault.json", 1, b'0', b"b");
+        let dest = temp_dir("duplicate");
+        let err = unpack_to(&mut Cursor::new(buffer), &dest).expect_err("must reject");
+        assert_eq!(err.code, "ARCHIVE_INVALID");
+        assert_eq!(fs::read(dest.join("vault.json")).expect("original"), b"a");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn rejects_links_devices_and_unknown_entry_types() {
+        for typeflag in [b'1', b'2', b'3', b'4', b'6', b'x'] {
+            let mut buffer = Vec::new();
+            // 大声明值也不能触发按大小分配缓冲区。
+            push_typed_entry(&mut buffer, "unsupported", MAX_TOTAL_SIZE, typeflag, &[]);
+            let dest = temp_dir("unsupported-type");
+            let err = unpack_to(&mut Cursor::new(buffer), &dest).expect_err("must reject");
+            assert_eq!(err.code, "ARCHIVE_INVALID");
+            assert!(!dest.join("unsupported").exists());
+            let _ = fs::remove_dir_all(&dest);
+        }
     }
 }
