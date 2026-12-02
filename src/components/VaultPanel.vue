@@ -718,7 +718,7 @@ async function handleExport(file) {
       try {
         prepared = await prepareMobileExport(file.id);
         if (!alive) return;
-        const saved = await chooseSavePath(prepared.name, `导出「${file.name}」`);
+        const saved = await chooseSavePath(prepared.dialogPath, `导出「${file.name}」`);
         if (!alive) return;
         if (!saved) {
           message.info("已取消导出。");
@@ -736,8 +736,8 @@ async function handleExport(file) {
         }
         message.error(normalized.message);
       } finally {
-        if (prepared?.path) {
-          await discardMobileExport(prepared.path).catch(() => {});
+        if (prepared?.operationId) {
+          await discardMobileExport(prepared.operationId).catch(() => {});
         }
         exportingId.value = null;
       }
@@ -1311,7 +1311,7 @@ async function handleBackupVault() {
       if (!alive) return;
       backupState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
       if (!archive) return;
-      const saved = await chooseSavePath(archive.name, "保存加密备份");
+      const saved = await chooseSavePath(archive.dialogPath, "保存加密备份");
       if (!alive) return;
       if (!saved) {
         message.info("已取消备份保存。");
@@ -1335,8 +1335,8 @@ async function handleBackupVault() {
       }
       message.error(normalized.message);
     } finally {
-      if (archive?.path) {
-        await discardMobileExport(archive.path).catch(() => {});
+      if (archive?.operationId) {
+        await discardMobileExport(archive.operationId).catch(() => {});
       }
     }
     return;

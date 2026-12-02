@@ -3,6 +3,7 @@ mod backup;
 mod export_staging;
 mod export_txn;
 mod file_store;
+mod mobile_export;
 mod restore;
 mod session;
 mod theme_store;
@@ -70,8 +71,9 @@ fn cleanup_picked_copies(app: &tauri::AppHandle, paths: &[String]) {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MobileExportFile {
-    path: String,
+    operation_id: String,
     name: String,
+    dialog_path: String,
     size: u64,
 }
 
@@ -111,10 +113,10 @@ fn unique_name(dir: &std::path::Path, name: &str) -> String {
     )
 }
 
-/// 把保险库中的单个文件解密到应用 `Documents` 目录，供系统「存储到文件」导出。
+/// 把保险库中的单个文件解密到 `Documents/mobile-exports/<操作 ID>/`，供系统导出。
 ///
 /// 只用于移动端：iOS 无法在用户选定位置旁创建同卷暂存目录，因此改由系统导出面板
-/// 复制沙盒内的文件。调用方导出结束（含取消）后必须调用 `discard_mobile_export`。
+/// 复制沙盒内的文件。调用方导出结束（含取消）后必须按操作 ID 调用清理命令。
 #[tauri::command]
 async fn prepare_mobile_export(
     app: tauri::AppHandle,
@@ -124,46 +126,48 @@ async fn prepare_mobile_export(
     let state = state.inner().clone();
     let documents = app.path().document_dir().map_err(|_| VaultError::disk())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let index_name = state.file_name_of(&id)?;
-        let name = unique_name(&documents, &index_name);
-        let target = documents.join(&name);
-        let exported = state.export_file_to_path(id, target.clone())?;
-        Ok(MobileExportFile {
-            path: target.to_string_lossy().into_owned(),
-            name,
-            size: exported.size,
-        })
+        let operation = mobile_export::create_operation(&documents)?;
+        let outcome = (|| {
+            let index_name = state.file_name_of(&id)?;
+            let name = unique_name(&operation.directory, &index_name);
+            let dialog_path = operation.dialog_path(&name);
+            let target = operation.directory.join(&name);
+            let exported = state.export_file_to_path(id, target)?;
+            Ok(MobileExportFile {
+                operation_id: operation.id.clone(),
+                name,
+                dialog_path,
+                size: exported.size,
+            })
+        })();
+        if outcome.is_err() {
+            let _ = mobile_export::discard_operation(&documents, &operation.id);
+        }
+        outcome
     })
     .await
     .map_err(|_| VaultError::internal())?
 }
 
-/// 删除 `prepare_mobile_export` 产生的沙盒副本；只允许删除 `Documents` 内的文件。
+/// 按 Rust 生成的操作 ID 删除一次移动端导出的专用暂存目录。
 #[tauri::command]
-fn discard_mobile_export(app: tauri::AppHandle, path: String) -> Result<(), VaultError> {
+fn discard_mobile_export(app: tauri::AppHandle, operation_id: String) -> Result<(), VaultError> {
     let documents = app.path().document_dir().map_err(|_| VaultError::disk())?;
-    let target = PathBuf::from(&path);
-    if !target.starts_with(&documents) {
-        return Err(VaultError::new(
-            "EXPORT_PATH_REJECTED",
-            "导出路径不在应用沙盒内，已拒绝删除。",
-        ));
-    }
-    let _ = std::fs::remove_file(&target);
-    Ok(())
+    mobile_export::discard_operation(&documents, &operation_id)
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupArchive {
-    path: String,
+    operation_id: String,
     name: String,
+    dialog_path: String,
     size: u64,
     file_count: u64,
 }
 
 /// 移动端备份：先按现有逻辑复制加密数据到缓存目录，再打成单一归档文件，
-/// 放到 `Documents` 交给系统导出面板。归档内容全是已加密数据，不涉及新加密格式。
+/// 放入专用导出目录交给系统面板。归档内容全是已加密数据，不涉及新加密格式。
 #[tauri::command]
 async fn backup_vault_archive(
     app: tauri::AppHandle,
@@ -178,11 +182,19 @@ async fn backup_vault_archive(
             vault::random_suffix().unwrap_or_else(|_| "tmp".to_string())
         ));
         std::fs::create_dir_all(&staging).map_err(|_| VaultError::disk())?;
+        let operation = match mobile_export::create_operation(&documents) {
+            Ok(operation) => operation,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        };
         let outcome = (|| {
             let summary = state.backup_vault(staging.clone(), &|_| {})?;
             let backup_dir = PathBuf::from(&summary.destination);
             let name = format!("Haven-备份-{}.havenbak", vault::unix_now()?);
-            let target = documents.join(&name);
+            let dialog_path = operation.dialog_path(&name);
+            let target = operation.directory.join(&name);
             let mut file = vault::create_private_file(&target)?;
             archive::pack_dir(&backup_dir, &mut file)?;
             file.sync_all().map_err(|_| VaultError::disk())?;
@@ -190,13 +202,17 @@ async fn backup_vault_archive(
                 .map(|meta| meta.len())
                 .unwrap_or(0);
             Ok(BackupArchive {
-                path: target.to_string_lossy().into_owned(),
+                operation_id: operation.id.clone(),
                 name,
+                dialog_path,
                 size,
                 file_count: summary.file_count,
             })
         })();
         let _ = std::fs::remove_dir_all(&staging);
+        if outcome.is_err() {
+            let _ = mobile_export::discard_operation(&documents, &operation.id);
+        }
         outcome
     })
     .await
@@ -688,6 +704,20 @@ pub fn run() {
                         .level(log::LevelFilter::Info)
                         .build(),
                 )?;
+            }
+
+            // 移动端启动时补偿上次异常终止遗留的导出明文；只处理专用目录。
+            #[cfg(mobile)]
+            match app.path().document_dir() {
+                Ok(documents) => {
+                    if let Err(error) = mobile_export::cleanup_stale_operations(&documents) {
+                        eprintln!(
+                            "haven: mobile export startup cleanup failed: {}",
+                            error.code
+                        );
+                    }
+                }
+                Err(_) => eprintln!("haven: mobile export startup cleanup unavailable"),
             }
 
             let config_dir = app.path().app_config_dir()?;

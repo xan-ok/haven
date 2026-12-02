@@ -141,7 +141,11 @@ export function previewPdf(id) {
 
 /** 系统保存对话框；取消时返回 null。 */
 export async function chooseSavePath(defaultName, title) {
-  const selected = await save({ title, defaultPath: defaultName });
+  // iOS 插件使用 fileName 定位 Documents 下的实际源文件；桌面仍使用 defaultPath。
+  const mobile = Boolean((await getPlatformInfo()).mobile);
+  const selected = await save(
+    mobile ? { title, fileName: defaultName } : { title, defaultPath: defaultName },
+  );
   return typeof selected === "string" ? selected : null;
 }
 
@@ -152,18 +156,18 @@ export function exportFile(id, targetPath) {
 
 /**
  * 移动端导出（第一步）：把文件解密到应用沙盒，供系统「存储到文件」导出。
- * 返回 { path, name, size }，导出结束必须调用 discardMobileExport 清理。
+ * 返回 { operationId, name, dialogPath, size }，导出结束必须清理该操作。
  */
 export function prepareMobileExport(id) {
   return vaultCommand("prepare_mobile_export", { id });
 }
 
-/** 移动端导出（第三步）：删除沙盒内的明文副本。 */
-export function discardMobileExport(path) {
-  return vaultCommand("discard_mobile_export", { path });
+/** 移动端导出（第三步）：按操作 ID 删除专用目录内的沙盒副本。 */
+export function discardMobileExport(operationId) {
+  return vaultCommand("discard_mobile_export", { operationId });
 }
 
-/** 移动端备份：生成单一归档文件；返回 { path, name, size, fileCount }。 */
+/** 移动端备份：返回 { operationId, name, dialogPath, size, fileCount }。 */
 export function backupVaultArchive() {
   return vaultCommand("backup_vault_archive");
 }
