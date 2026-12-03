@@ -8,6 +8,7 @@ export default defineConfig({
   // 避免 Tauri CLI 的输出被 Vite 清屏覆盖
   clearScreen: false,
   server: {
+    host: "0.0.0.0",
     port: 1420,
     strictPort: true,
     watch: {

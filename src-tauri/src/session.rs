@@ -411,15 +411,36 @@ pub struct AppState {
 
 impl AppState {
     /// 启动时依据记忆的位置决定初始状态。绝不自动创建新保险库。
-    pub fn bootstrap(config_path: PathBuf, app_cache_dir: PathBuf) -> Self {
+    ///
+    /// `app_data_dir` 传入后，配置路径失效时会尝试在
+    /// `<app_data_dir>/我的保险库` 自动发现（iOS 重装场景）。
+    pub fn bootstrap(
+        config_path: PathBuf,
+        app_cache_dir: PathBuf,
+        app_data_dir: Option<PathBuf>,
+    ) -> Self {
         let session = match read_location(&config_path) {
             Ok(Some(dir)) => match vault::read_metadata(&dir)
                 .and_then(|metadata| vault::validate_metadata(&metadata))
             {
                 Ok(_) => Session::locked(dir),
-                Err(err) => Session::unavailable(Some(dir), err.message),
+                Err(err) => {
+                    if let Some(auto) =
+                        Self::try_autodiscover(&config_path, app_data_dir.as_deref())
+                    {
+                        auto
+                    } else {
+                        Session::unavailable(Some(dir), err.message)
+                    }
+                }
             },
-            Ok(None) => Session::uninitialized(),
+            Ok(None) => {
+                if let Some(auto) = Self::try_autodiscover(&config_path, app_data_dir.as_deref()) {
+                    auto
+                } else {
+                    Session::uninitialized()
+                }
+            }
             Err(err) => Session::unavailable(None, err.message),
         };
 
@@ -434,6 +455,19 @@ impl AppState {
                 exit_phase: AtomicU8::new(EXIT_RUNNING),
             }),
         }
+    }
+
+    fn try_autodiscover(config_path: &Path, app_data_dir: Option<&Path>) -> Option<Session> {
+        let app_data = app_data_dir?;
+        let candidate = app_data.join(VAULT_DIR_NAME);
+        if vault::read_metadata(&candidate)
+            .and_then(|m| vault::validate_metadata(&m))
+            .is_err()
+        {
+            return None;
+        }
+        let _ = write_location(config_path, &candidate);
+        Some(Session::locked(candidate))
     }
 
     fn session(&self) -> MutexGuard<'_, Session> {
@@ -1183,7 +1217,7 @@ mod tests {
         let config_path = temp.path().join(CONFIG_FILE);
         write_location(&config_path, &vault_dir).expect("write location");
 
-        let state = AppState::bootstrap(config_path, temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path, temp.path().join("cache"), None);
         let status = state.status();
         assert_eq!(status.state, "locked");
         assert_eq!(status.vault_path.as_deref(), vault_dir.to_str());
@@ -1197,7 +1231,7 @@ mod tests {
         let config_path = temp.path().join(CONFIG_FILE);
         write_location(&config_path, &vault_dir).expect("write location");
 
-        let state = AppState::bootstrap(config_path, temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path, temp.path().join("cache"), None);
         let status = state.status();
         assert_eq!(status.state, "unavailable");
         assert!(status.message.is_some());
@@ -1207,7 +1241,11 @@ mod tests {
     #[test]
     fn create_then_unlock_flow_keeps_key_in_backend() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
 
         let created = state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
@@ -1234,7 +1272,11 @@ mod tests {
     #[test]
     fn create_is_rejected_while_unlocked() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
 
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
@@ -1249,7 +1291,11 @@ mod tests {
     #[test]
     fn open_rejects_non_vault_directory() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
 
         let err = state
             .open_vault(temp.path().to_path_buf())
@@ -1260,7 +1306,11 @@ mod tests {
     #[test]
     fn unlock_without_vault_is_rejected() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
 
         let err = state
             .unlock_vault(PASSWORD.to_string())
@@ -1271,7 +1321,11 @@ mod tests {
     #[test]
     fn import_after_lock_is_rejected() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1294,7 +1348,11 @@ mod tests {
     #[test]
     fn idle_cancel_does_not_block_later_imports() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1311,7 +1369,11 @@ mod tests {
     #[test]
     fn cancel_only_affects_tasks_started_before_it() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
 
         let before = state.inner.gate.begin().expect("permit");
         state.request_cancel();
@@ -1325,7 +1387,11 @@ mod tests {
     #[test]
     fn lock_timeout_reports_busy_and_keeps_vault_unlocked() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1346,7 +1412,11 @@ mod tests {
     #[test]
     fn shutdown_clears_key_even_with_active_task() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1360,7 +1430,11 @@ mod tests {
     #[test]
     fn preview_after_lock_is_rejected() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1380,7 +1454,11 @@ mod tests {
         fs::write(&source, plain).expect("write source");
         let source_path = source.to_str().expect("utf8").to_string();
 
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1409,7 +1487,11 @@ mod tests {
     #[test]
     fn preview_unknown_id_is_rejected() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1428,7 +1510,7 @@ mod tests {
         fs::write(&source, b"persisted secret").expect("write source");
         let source_path = source.to_str().expect("utf8").to_string();
 
-        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"), None);
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1446,7 +1528,7 @@ mod tests {
 
         // 模拟完全退出后重新启动。
         drop(state);
-        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"));
+        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"), None);
         assert_eq!(restarted.status().state, "locked");
         restarted
             .unlock_vault(PASSWORD.to_string())
@@ -1470,7 +1552,7 @@ mod tests {
         fs::write(folder.join("a.txt"), b"a").expect("a");
         fs::write(folder.join("子目录").join("b.txt"), b"b").expect("b");
 
-        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"), None);
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1482,7 +1564,7 @@ mod tests {
         assert_eq!(state.list_files().expect("list").len(), 2);
 
         drop(state);
-        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"));
+        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"), None);
         restarted
             .unlock_vault(PASSWORD.to_string())
             .expect("unlock after restart");
@@ -1507,7 +1589,7 @@ mod tests {
         let source = temp.path().join("photo.jpg");
         fs::write(&source, b"rename me").expect("write source");
 
-        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"), None);
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1535,7 +1617,7 @@ mod tests {
         state.unlock_vault(PASSWORD.to_string()).expect("unlock");
 
         drop(state);
-        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"));
+        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"), None);
         restarted
             .unlock_vault(PASSWORD.to_string())
             .expect("unlock after restart");
@@ -1557,7 +1639,7 @@ mod tests {
             sources.push(path.to_str().expect("utf8").to_string());
         }
 
-        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"), None);
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1581,7 +1663,7 @@ mod tests {
         assert_eq!(state.verify_files().expect("verify").ok.len(), 1);
 
         drop(state);
-        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"));
+        let restarted = AppState::bootstrap(config_path, temp.path().join("cache"), None);
         restarted
             .unlock_vault(PASSWORD.to_string())
             .expect("unlock after restart");
@@ -1595,7 +1677,11 @@ mod tests {
     #[test]
     fn export_roundtrip_and_guards() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1650,7 +1736,11 @@ mod tests {
     #[test]
     fn delete_coordinates_with_tasks_lock_and_repeat_requests() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1735,7 +1825,11 @@ mod tests {
     #[test]
     fn delete_unknown_commit_revokes_key_and_recovers_on_reunlock() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1774,7 +1868,11 @@ mod tests {
     #[test]
     fn import_unknown_commit_revokes_key_and_preserves_file() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1807,7 +1905,11 @@ mod tests {
     #[test]
     fn recovery_error_revokes_session_key() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -1860,7 +1962,7 @@ mod tests {
             vault::create_vault_dir(&parent_b, "another password 456").expect("create vault b");
         let config_path = temp.path().join(CONFIG_FILE);
         write_location(&config_path, &vault_b).expect("write location");
-        let state = AppState::bootstrap(config_path, temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path, temp.path().join("cache"), None);
         assert_eq!(state.status().state, "locked");
 
         // 锁定状态下仅凭备份自己的主密码完成验证与恢复。
@@ -1931,7 +2033,7 @@ mod tests {
             fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).expect("partial mode");
         }
 
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), cache.clone());
+        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), cache.clone(), None);
         // 未解锁也必须执行启动扫描。
         state.recover_exports();
         assert!(!sidecar.exists());
@@ -1942,7 +2044,11 @@ mod tests {
     #[test]
     fn exit_is_idempotent_and_rejects_new_tasks() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
 
         // 直接置位退出标志，验证新任务被拒绝（不受解锁状态影响）。
         state.inner.exiting.store(true, Ordering::SeqCst);
@@ -1976,7 +2082,11 @@ mod tests {
     #[test]
     fn exit_timeout_still_clears_key() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         {
             let mut session = state
                 .inner
@@ -2016,7 +2126,11 @@ mod tests {
     #[test]
     fn exit_proceeds_when_operation_lock_is_held() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         {
             let mut session = state.session();
             session.mark_unlocked(
@@ -2056,7 +2170,11 @@ mod tests {
     #[test]
     fn exit_rejects_unlock_commit_and_does_not_restore_key() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -2102,7 +2220,11 @@ mod tests {
     #[test]
     fn exit_clears_key_committed_by_earlier_unlock() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -2129,7 +2251,7 @@ mod tests {
         // create：拒绝提交，且不创建位置配置。
         let temp = TempDir::new().expect("temp dir");
         let config_path = temp.path().join("config").join(CONFIG_FILE);
-        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"));
+        let state = AppState::bootstrap(config_path.clone(), temp.path().join("cache"), None);
         state.inner.exiting.store(true, Ordering::SeqCst);
 
         let err = state
@@ -2143,7 +2265,7 @@ mod tests {
         // A、B 位于不同 TempDir，任何位置写入或会话切换都会产生可观察差异。
         let temp_a = TempDir::new().expect("temp dir");
         let config_a = temp_a.path().join("config").join(CONFIG_FILE);
-        let state_a = AppState::bootstrap(config_a.clone(), temp_a.path().join("cache"));
+        let state_a = AppState::bootstrap(config_a.clone(), temp_a.path().join("cache"), None);
         let created_a = state_a
             .create_vault(temp_a.path().to_path_buf(), PASSWORD.to_string())
             .expect("create A");
@@ -2158,7 +2280,7 @@ mod tests {
 
         let temp_b = TempDir::new().expect("temp dir");
         let config_b = temp_b.path().join("config").join(CONFIG_FILE);
-        let state_b = AppState::bootstrap(config_b, temp_b.path().join("cache"));
+        let state_b = AppState::bootstrap(config_b, temp_b.path().join("cache"), None);
         let created_b = state_b
             .create_vault(temp_b.path().to_path_buf(), PASSWORD.to_string())
             .expect("create B");
@@ -2196,7 +2318,11 @@ mod tests {
     #[test]
     fn missing_vault_fails_closed_and_can_reunlock() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         let status = state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -2227,7 +2353,11 @@ mod tests {
     #[test]
     fn mobile_export_writes_identical_bytes() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -2252,7 +2382,11 @@ mod tests {
     #[test]
     fn mobile_backup_archive_round_trip_and_rejects_bad_input() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         let created = state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -2324,7 +2458,11 @@ mod tests {
     #[test]
     fn missing_metadata_fails_closed() {
         let temp = TempDir::new().expect("temp dir");
-        let state = AppState::bootstrap(temp.path().join(CONFIG_FILE), temp.path().join("cache"));
+        let state = AppState::bootstrap(
+            temp.path().join(CONFIG_FILE),
+            temp.path().join("cache"),
+            None,
+        );
         let status = state
             .create_vault(temp.path().to_path_buf(), PASSWORD.to_string())
             .expect("create");
@@ -2341,16 +2479,22 @@ mod tests {
     #[test]
     fn replaced_vault_fingerprint_fails_closed() {
         let temp_a = TempDir::new().expect("temp dir");
-        let state_a =
-            AppState::bootstrap(temp_a.path().join(CONFIG_FILE), temp_a.path().join("cache"));
+        let state_a = AppState::bootstrap(
+            temp_a.path().join(CONFIG_FILE),
+            temp_a.path().join("cache"),
+            None,
+        );
         let created_a = state_a
             .create_vault(temp_a.path().to_path_buf(), PASSWORD.to_string())
             .expect("create A");
         let vault_a = PathBuf::from(created_a.vault_path.expect("vault path"));
 
         let temp_b = TempDir::new().expect("temp dir");
-        let state_b =
-            AppState::bootstrap(temp_b.path().join(CONFIG_FILE), temp_b.path().join("cache"));
+        let state_b = AppState::bootstrap(
+            temp_b.path().join(CONFIG_FILE),
+            temp_b.path().join("cache"),
+            None,
+        );
         let created_b = state_b
             .create_vault(temp_b.path().to_path_buf(), PASSWORD.to_string())
             .expect("create B");
@@ -2376,6 +2520,7 @@ mod tests {
         let state = AppState::bootstrap(
             PathBuf::from("/nonexistent-haven-config/vault-location.json"),
             PathBuf::from(cache),
+            None,
         );
         let permit = state.inner.gate.begin().expect("permit");
         let start = std::time::Instant::now();

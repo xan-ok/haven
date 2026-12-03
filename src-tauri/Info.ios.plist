@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  iOS 14+ 访问局域网需要本地网络授权。
+	  仅开发调试时用于连接 Mac 上的 Vite 开发服务器（devUrl）。
+	  生产构建前端资源打包在 App 内，不发起任何网络请求；
+	  Release 打包前应评估是否移除此声明。
+	-->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>开发调试时需要连接同一局域网内的开发服务器以加载界面。</string>
+</dict>
+</plist>

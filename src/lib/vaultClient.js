@@ -104,6 +104,26 @@ export async function chooseFiles(title) {
   return typeof selected === "string" ? [selected] : [];
 }
 
+/**
+ * 移动端相册/媒体选择器。iOS 上走 PHPicker（系统相册），
+ * 桌面端自动退化为普通文件选择器（不 pickerMode 不被支持）。
+ * 取消时返回空数组。
+ */
+export async function chooseMediaFiles(title) {
+  const platform = await getPlatformInfo();
+  const usePickerMode = platform.mobile && isTauri();
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    title,
+    ...(usePickerMode ? { pickerMode: "media" } : {}),
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((path) => typeof path === "string");
+  }
+  return typeof selected === "string" ? [selected] : [];
+}
+
 export function importFiles(paths) {
   return vaultCommand("import_files", { paths });
 }

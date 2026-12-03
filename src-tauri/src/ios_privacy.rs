@@ -116,10 +116,16 @@ mod ui {
     static COVER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
     static INSTALLED: AtomicBool = AtomicBool::new(false);
+    // didEnterBackground 到来时先标记；1s 内 sceneDidBecomeActive 来了就取消。
+    // 这样 PHPicker 等临时全屏 modal 不会触发真 lock，锁屏/切 App 则正常锁。
+    static PENDING_LOCK: AtomicBool = AtomicBool::new(false);
     static ORIGINAL_SCENE_WILL_RESIGN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIGINAL_SCENE_DID_ACTIVE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    static ORIGINAL_SCENE_DID_BACKGROUND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    static ORIGINAL_SCENE_WILL_FOREGROUND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIGINAL_APP_WILL_RESIGN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIGINAL_APP_DID_ACTIVE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    static ORIGINAL_APP_DID_BACKGROUND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
     unsafe fn selector(name: &[u8]) -> Sel {
         debug_assert_eq!(name.last(), Some(&0));
@@ -187,19 +193,33 @@ mod ui {
     }
 
     unsafe fn suspend_native() {
-        // 先于 tao 原实现显示遮罩并启动锁定；scene 与非 scene 共用同一入口。
+        // 只显示遮罩（防系统快照），不在 resignActive 时锁定主密钥。
         unsafe { show() };
-        if let Some(app) = APP.get() {
-            let state = app.state::<crate::session::AppState>().inner().clone();
-            std::mem::drop(tauri::async_runtime::spawn_blocking(move || state.lock()));
-        }
+    }
+
+    unsafe fn enter_background_native() {
+        // 延迟 lock：3s 内 sceneDidBecomeActive 来了就取消（PHPicker 等临时 modal）。
+        // PHPicker 选照片通常 2-10s，3s 足够覆盖真 modal 返回，又能在真后台锁屏后及时锁。
+        PENDING_LOCK.store(true, Ordering::SeqCst);
+        unsafe { show() };
+        let handle = APP.get().cloned();
+        std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+            if PENDING_LOCK.swap(false, Ordering::SeqCst) {
+                if let Some(app) = handle {
+                    let state = app.state::<crate::session::AppState>().inner().clone();
+                    let _ = state.lock();
+                }
+            }
+        }));
     }
 
     fn resume_native() {
+        // 取消 pending lock：PHPicker 返回等场景下 didBecomeActive 会在延迟窗口内触发。
+        PENDING_LOCK.store(false, Ordering::SeqCst);
         if !GATE.resume() {
             return;
         }
-        // 恢复事件只启动重新认证流程；遮罩继续保留到前端锁屏渲染完成。
         if let Some(app) = APP.get() {
             let _ = app.emit("haven://mobile-resumed", GATE.current());
         }
@@ -210,8 +230,20 @@ mod ui {
         unsafe { call_original(&ORIGINAL_SCENE_WILL_RESIGN, this, selector, scene) }
     }
 
+    unsafe extern "C" fn scene_did_enter_background(this: Id, selector: Sel, scene: Id) {
+        unsafe { call_original(&ORIGINAL_SCENE_DID_BACKGROUND, this, selector, scene) }
+        unsafe { enter_background_native() };
+    }
+
     unsafe extern "C" fn scene_did_become_active(this: Id, selector: Sel, scene: Id) {
         unsafe { call_original(&ORIGINAL_SCENE_DID_ACTIVE, this, selector, scene) }
+        resume_native();
+    }
+
+    // PHPicker (.fullScreen) dismiss 后，iOS scene 架构可能触发的是 sceneWillEnterForeground
+    // 而不是 sceneDidBecomeActive。这里也 hook 一下确保不漏。
+    unsafe extern "C" fn scene_will_enter_foreground(this: Id, selector: Sel, scene: Id) {
+        unsafe { call_original(&ORIGINAL_SCENE_WILL_FOREGROUND, this, selector, scene) }
         resume_native();
     }
 
@@ -220,8 +252,12 @@ mod ui {
         unsafe { call_original(&ORIGINAL_APP_WILL_RESIGN, this, selector, app) }
     }
 
+    unsafe extern "C" fn application_did_enter_background(this: Id, selector: Sel, app: Id) {
+        unsafe { call_original(&ORIGINAL_APP_DID_BACKGROUND, this, selector, app) }
+        unsafe { enter_background_native() };
+    }
+
     unsafe extern "C" fn application_did_become_active(this: Id, selector: Sel, app: Id) {
-        // tao 未声明此方法时原 IMP 为空；真实 DidBecomeActive 才解除 inactive 门控。
         unsafe { call_original(&ORIGINAL_APP_DID_ACTIVE, this, selector, app) }
         resume_native();
     }
@@ -257,37 +293,93 @@ mod ui {
                 return false;
             }
 
-            // tao 没有 legacy DidBecomeActive；优先添加本类方法，已存在时再保存并替换原 IMP。
-            let app_active_selector = selector(b"applicationDidBecomeActive:\0");
-            let app_active_added = class_addMethod(
+            // tao 没有 sceneDidEnterBackground / applicationDidEnterBackground /
+            // applicationDidBecomeActive；用 class_addMethod 添加我们的实现。
+            // class_addMethod 失败说明方法已存在，用 class_getInstanceMethod 取原 IMP。
+            fn add_or_get_original(
+                class: Id,
+                sel: Sel,
+                impl_: Id,
+                types: *const c_char,
+            ) -> (bool, *mut c_void) {
+                let added = unsafe { class_addMethod(class, sel, impl_, types) };
+                if added {
+                    return (true, ptr::null_mut());
+                }
+                let method = unsafe { class_getInstanceMethod(class, sel) };
+                if method.is_null() {
+                    return (false, ptr::null_mut());
+                }
+                (false, unsafe { method_getImplementation(method) })
+            }
+
+            let scene_bg_sel = selector(b"sceneDidEnterBackground:\0");
+            let (scene_bg_added, original_scene_bg) = add_or_get_original(
+                scene_class,
+                scene_bg_sel,
+                scene_did_enter_background as Id,
+                c"v@:@".as_ptr(),
+            );
+
+            let app_active_sel = selector(b"applicationDidBecomeActive:\0");
+            let (app_active_added, original_app_active) = add_or_get_original(
                 app_class,
-                app_active_selector,
+                app_active_sel,
                 application_did_become_active as Id,
                 c"v@:@".as_ptr(),
             );
-            let app_active = if app_active_added {
-                ptr::null_mut()
-            } else {
-                class_getInstanceMethod(app_class, app_active_selector)
-            };
-            let original_app_active = if app_active.is_null() {
-                ptr::null_mut()
-            } else {
-                method_getImplementation(app_active)
-            };
-            if !app_active_added && (app_active.is_null() || original_app_active.is_null()) {
+
+            let app_bg_sel = selector(b"applicationDidEnterBackground:\0");
+            let (app_bg_added, original_app_bg) = add_or_get_original(
+                app_class,
+                app_bg_sel,
+                application_did_enter_background as Id,
+                c"v@:@".as_ptr(),
+            );
+
+            // applicationDidBecomeActive 和 sceneDidEnterBackground 失败都不阻止安装；
+            // 这些都是 tao 可能没实现的可选方法。applicationDidEnterBackground 同理。
+            if !app_active_added && (original_app_active.is_null()) {
                 return false;
             }
 
             ORIGINAL_SCENE_WILL_RESIGN.store(original_scene_resign, Ordering::Release);
             ORIGINAL_SCENE_DID_ACTIVE.store(original_scene_active, Ordering::Release);
+            ORIGINAL_SCENE_DID_BACKGROUND.store(original_scene_bg, Ordering::Release);
             ORIGINAL_APP_WILL_RESIGN.store(original_app_resign, Ordering::Release);
             ORIGINAL_APP_DID_ACTIVE.store(original_app_active, Ordering::Release);
+            ORIGINAL_APP_DID_BACKGROUND.store(original_app_bg, Ordering::Release);
+
+            // PHPicker (.fullScreen) dismiss 后可能走 sceneWillEnterForeground 而不是 sceneDidBecomeActive。
+            let scene_fg_sel = selector(b"sceneWillEnterForeground:\0");
+            let (scene_fg_added, original_scene_fg) = add_or_get_original(
+                scene_class,
+                scene_fg_sel,
+                scene_will_enter_foreground as Id,
+                c"v@:@".as_ptr(),
+            );
+            ORIGINAL_SCENE_WILL_FOREGROUND.store(original_scene_fg, Ordering::Release);
+            if !scene_fg_added {
+                let scene_fg_method = class_getInstanceMethod(scene_class, scene_fg_sel);
+                if !scene_fg_method.is_null() {
+                    method_setImplementation(scene_fg_method, scene_will_enter_foreground as Id);
+                }
+            }
+
             method_setImplementation(scene_resign, scene_will_resign_active as Id);
             method_setImplementation(scene_active, scene_did_become_active as Id);
             method_setImplementation(app_resign, application_will_resign_active as Id);
+            if !scene_bg_added {
+                let scene_bg_method = class_getInstanceMethod(scene_class, scene_bg_sel);
+                method_setImplementation(scene_bg_method, scene_did_enter_background as Id);
+            }
             if !app_active_added {
-                method_setImplementation(app_active, application_did_become_active as Id);
+                let app_active_method = class_getInstanceMethod(app_class, app_active_sel);
+                method_setImplementation(app_active_method, application_did_become_active as Id);
+            }
+            if !app_bg_added {
+                let app_bg_method = class_getInstanceMethod(app_class, app_bg_sel);
+                method_setImplementation(app_bg_method, application_did_enter_background as Id);
             }
             INSTALLED.store(true, Ordering::Release);
             true

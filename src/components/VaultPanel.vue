@@ -44,6 +44,7 @@ import {
   chooseDirectories,
   chooseDirectory,
   chooseFiles,
+  chooseMediaFiles,
   chooseSavePath,
   createFolder,
   deleteFile,
@@ -1197,6 +1198,14 @@ async function runImport(paths) {
 async function handleImport() {
   if (importing.value) return;
   const paths = await chooseFiles("选择要导入保险库的文件");
+  if (!paths.length) return;
+  await runImport(paths);
+}
+
+/** 移动端相册/照片库导入。iOS 走 PHPicker（系统相册选择器）。 */
+async function handleImportFromPhotos() {
+  if (importing.value) return;
+  const paths = await chooseMediaFiles("选择要导入的照片或视频");
   if (!paths.length) return;
   await runImport(paths);
 }
@@ -2375,6 +2384,16 @@ onBeforeUnmount(() => {
           @click="handleImport"
         >
           导入文件
+        </n-button>
+        <n-button
+          v-if="mobile"
+          size="large"
+          secondary
+          :loading="importing"
+          :disabled="importing"
+          @click="handleImportFromPhotos"
+        >
+          从相册导入
         </n-button>
         <n-button
           v-if="!mobile"

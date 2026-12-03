@@ -2,6 +2,16 @@
  * 设计变量默认值 = Haven Original。
  * 运行时由 src/theme/manager.js 覆盖，主题切换只改变量，不重写组件样式。
  */
+
+/* iOS 禁用双击缩放（300ms 点击延迟）。对按钮/交互元素应用 manipulation
+   让浏览器认为用户意图是 tap，而非 double-tap-to-zoom。 */
+button,
+a,
+[role="button"],
+.n-button {
+  touch-action: manipulation;
+}
+
 :root {
   --haven-bg-top: #fbf8f3;
   --haven-bg-bottom: #f1ece4;
@@ -102,6 +112,8 @@ button {
   justify-content: flex-start;
   padding: 28px 32px;
   overflow-y: auto;
+  /* flex item 默认 min-height:auto 会阻止父 flex 容器滚动；显式清零。 */
+  min-height: 0;
   /* 极淡的暖色光晕，避免大面积纯色带来的冷感 */
   background: radial-gradient(
     620px 420px at 50% 32%,
@@ -117,6 +129,9 @@ button {
   align-items: center;
   width: 100%;
   margin-block: auto;
+  /* flex 子项必须允许收缩，否则父 overflow-y: auto 永远不触发 */
+  min-height: 0;
+  flex-shrink: 0;
 }
 
 .haven-card {

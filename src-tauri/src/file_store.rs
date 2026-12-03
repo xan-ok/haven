@@ -1804,6 +1804,55 @@ fn scan_failure(path: &Path, error: VaultError) -> FailedFile {
     }
 }
 
+/// 把 iOS/Tauri 传来的路径规范化为 Rust 可识别的绝对路径。
+///
+/// iOS 上 Swift `URL` 序列化为 JSON 时可能保留 `file://` 前缀和 percent-encoding。
+/// 桌面端直接传 `/Users/...` 这样的纯路径。本函数处理两种情况。
+fn normalize_input_path(raw: &str) -> PathBuf {
+    let stripped = if let Some(rest) = raw.strip_prefix("file://") {
+        // file:///var/... → /var/...；注意 iOS 上 host 为空时前面是 triple slash
+        if let Some(host_end) = rest.find('/') {
+            // 跳过中间可能出现的空 host 段：file:///path → rest = "/path"
+            let path_part = if rest[..host_end].is_empty() {
+                &rest[host_end..]
+            } else {
+                // 罕见情况：file://host/path（网络路径），按原样返回让上层报错
+                rest
+            };
+            path_part.to_string()
+        } else {
+            // file://host 无后续路径，按原样
+            rest.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+    // percent-decode（Tauri 插件在 Swift→JSON 过程中会对特殊字符编码）
+    let decoded = percent_decode(&stripped);
+    PathBuf::from(decoded)
+}
+
+/// 最简 percent-decode：把 `%XX` 转成对应字节，遇到非法序列保留原样。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &input[i + 1..i + 3];
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // 安全解码：Rust 字符串必须是合法 UTF-8
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
 /// 把导入路径展开为普通文件列表：目录递归收集，符号链接与特殊文件拒绝。
 ///
 /// 扫描使用显式栈而不是递归，避免深层目录导致栈溢出；不跟随任何符号链接，
@@ -1819,8 +1868,9 @@ fn expand_import_paths(
         if cancel() {
             return (files, failures, true);
         }
-        let path = Path::new(raw_path);
-        let metadata = match fs::symlink_metadata(path) {
+        let path = normalize_input_path(raw_path);
+        let path_ref: &Path = &path;
+        let metadata = match fs::symlink_metadata(path_ref) {
             Ok(metadata) => metadata,
             Err(err) => {
                 let error = if err.kind() == ErrorKind::NotFound {
@@ -1828,15 +1878,15 @@ fn expand_import_paths(
                 } else {
                     VaultError::source_unreadable()
                 };
-                failures.push(scan_failure(path, error));
+                failures.push(scan_failure(path_ref, error));
                 continue;
             }
         };
         if metadata.file_type().is_symlink() || (!metadata.is_file() && !metadata.is_dir()) {
-            failures.push(scan_failure(path, VaultError::source_unsupported()));
+            failures.push(scan_failure(path_ref, VaultError::source_unsupported()));
         } else if metadata.is_file() {
-            files.push(path.to_path_buf());
-        } else if walk_directory(path, &mut files, &mut failures, cancel) {
+            files.push(path);
+        } else if walk_directory(path_ref, &mut files, &mut failures, cancel) {
             return (files, failures, true);
         }
     }

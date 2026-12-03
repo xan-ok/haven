@@ -165,8 +165,9 @@ async function handleMobileForeground(nativeGeneration = null, nativeEvent = fal
 }
 
 /**
- * 移动端生命周期保护：原生 Suspended 已先覆盖 UIKit；这里保留 Web 遮罩与锁定作为
- * 第二层保护。进程被系统终止时主密钥随内存消失，不依赖终止回调。
+ * 移动端生命周期保护：
+ * - 原生 sceneDidEnterBackground / applicationDidEnterBackground 才真正 lock
+ * - 这里只做遮罩，避免 iOS 系统 modal（PHPicker、来电等）触发误锁
  */
 async function handleVisibilityChange() {
   if (!mobile.value || !isTauri()) return;
@@ -176,12 +177,9 @@ async function handleVisibilityChange() {
       window.clearTimeout(resumeRetryTimer);
       resumeRetryTimer = null;
     }
+    // 仅显示隐私遮罩防系统快照，不锁定主密钥。
+    // 原生 enter_background_native() 负责真正 lock。
     privacyCover.value = true;
-    try {
-      await lockVault();
-    } catch {
-      // 锁定失败也保持遮罩，回到前台会重试。
-    }
     return;
   }
   await handleMobileForeground();

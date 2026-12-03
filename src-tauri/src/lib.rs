@@ -786,9 +786,14 @@ pub fn run() {
 
             let config_dir = app.path().app_config_dir()?;
             let app_cache_dir = app.path().app_cache_dir()?;
+            let app_data_dir = app.path().app_data_dir().ok();
             // 缓存目录创建失败不应阻止应用启动；导出会在解析暂存目录时失败关闭。
             let _ = std::fs::create_dir_all(&app_cache_dir);
-            let state = AppState::bootstrap(config_dir.join(session::CONFIG_FILE), app_cache_dir);
+            let state = AppState::bootstrap(
+                config_dir.join(session::CONFIG_FILE),
+                app_cache_dir,
+                app_data_dir,
+            );
             app.manage(state.clone());
             #[cfg(desktop)]
             install_menu(app.handle())?;

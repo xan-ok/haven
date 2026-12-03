@@ -14,6 +14,11 @@ rust-version = "1.90"
 name = "haven_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# 生产/独立运行（含 iOS release 打包）必须启用：把前端资源嵌入二进制，
+# 由 tauri://localhost 从内置资源提供，不依赖任何开发服务器或网络。
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2.7.6", features = [] }
 
