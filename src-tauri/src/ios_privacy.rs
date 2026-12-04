@@ -250,7 +250,7 @@ mod ui {
                     Err(ref e) if e.code == "LOCK_BUSY" => {
                         attempt += 1;
                         if attempt >= MAX_ATTEMPTS {
-                            state.mark_pending_lock(epoch);
+                            state.mark_pending_lock_if_epoch(epoch);
                             return;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -258,7 +258,7 @@ mod ui {
                     Err(_) => {
                         // 硬错误（如 VAULT_UNAVAILABLE、状态文件损坏、退出期间等）：
                         // 也必须保留 pending，恢复前台时继续尝试。
-                        state.mark_pending_lock(epoch);
+                        state.mark_pending_lock_if_epoch(epoch);
                         return;
                     }
                 }

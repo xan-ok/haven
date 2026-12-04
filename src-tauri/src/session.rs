@@ -719,6 +719,20 @@ impl AppState {
         self.inner.pending_lock_epoch.store(epoch, Ordering::SeqCst);
     }
 
+    /// 带 epoch 校验的条件写入 pending。在 `operation` 锁内确认
+    /// 当前解锁代际仍等于 `epoch` 才写入；代际已变（用户已重新解锁）则放弃。
+    ///
+    /// 用于旧后台任务释放锁后才执行 pending 写入的竞态窗口。
+    #[cfg(any(target_os = "ios", test))]
+    pub fn mark_pending_lock_if_epoch(&self, epoch: u64) -> bool {
+        let _operation = self.operation();
+        if self.unlock_epoch() != epoch {
+            return false;
+        }
+        self.inner.pending_lock_epoch.store(epoch, Ordering::SeqCst);
+        true
+    }
+
     /// 当前待锁定的会话代际；0 表示无待锁定。只读，不改变状态。
     #[cfg(any(target_os = "ios", test))]
     pub fn pending_lock_epoch(&self) -> u64 {
@@ -1614,6 +1628,59 @@ mod tests {
         // 旧后台任务再来：代际已变 → 跳过。
         assert!(state.lock_if_unlock_epoch(epoch).expect("stale").is_none());
         assert_eq!(state.status().state, "unlocked");
+    }
+
+    // ---------- 旧任务写过期 pending 的竞态修复 ----------
+
+    #[test]
+    fn mark_pending_lock_if_epoch_rejects_stale_epoch() {
+        // 竞态场景：旧后台任务锁定失败，释放 operation 锁；
+        // 用户重新解锁，推进 epoch；旧任务随后才执行 mark_pending_lock(old_epoch)。
+        // 修复后：旧 pending 写入被拒绝，新会话不受影响。
+        let (_temp, state) = lifecycle_state();
+        let old_epoch = state.unlock_epoch();
+        assert_eq!(state.status().state, "unlocked");
+
+        // 用户先重新解锁（推进 epoch + note_unlocked 清 pending）。
+        simulate_unlock(&state);
+        let new_epoch = state.unlock_epoch();
+        assert_ne!(new_epoch, old_epoch);
+        assert_eq!(state.pending_lock_epoch(), 0);
+
+        // 旧后台任务晚到：尝试写 pending。
+        let written = state.mark_pending_lock_if_epoch(old_epoch);
+        assert!(!written, "旧 epoch 写入必须被拒绝");
+        assert_eq!(state.pending_lock_epoch(), 0, "pending 保持 0");
+        assert_eq!(state.status().state, "unlocked", "新会话保持解锁");
+        // 关键：新会话的旧 epoch 不应该被锁。
+        assert!(
+            state
+                .lock_if_unlock_epoch(old_epoch)
+                .expect("stale")
+                .is_none(),
+            "旧后台任务不得锁新会话"
+        );
+        assert_eq!(state.status().state, "unlocked");
+    }
+
+    #[test]
+    fn mark_pending_lock_if_epoch_writes_when_epoch_still_valid() {
+        // 正常场景：后台任务锁定失败，用户尚未重新解锁 → 当前 epoch 的 pending 应成功写入。
+        let (_temp, state) = lifecycle_state();
+        let epoch = state.unlock_epoch();
+        assert!(state.mark_pending_lock_if_epoch(epoch));
+        assert_eq!(state.pending_lock_epoch(), epoch);
+        assert_eq!(state.status().state, "unlocked");
+
+        // 恢复前台：pending 成功被消费并锁定。
+        assert!(
+            state
+                .lock_if_unlock_epoch(epoch)
+                .expect("resume ok")
+                .is_some()
+        );
+        assert_eq!(state.status().state, "locked");
+        assert_eq!(state.pending_lock_epoch(), 0);
     }
 
     // note_unlocked 前移后，选择器场景的原有测试继续通过。
