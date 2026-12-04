@@ -280,19 +280,56 @@ mod ui {
         };
         let state = app.state::<crate::session::AppState>().inner().clone();
 
-        let pending_epoch = state.take_pending_lock_epoch();
+        let pending_epoch = state.pending_lock_epoch();
         if pending_epoch != 0 {
-            // 有待锁定：在后台线程完成锁定（含代际检查），成功后再推进遮罩门控。
-            // 主线程到此立即返回，UIKit 遮罩继续保护直到锁定完成。
+            // 有待锁定：在后台线程完成锁定（含代际检查），**成功后**才推进遮罩门控。
+            // 失败（LOCK_BUSY 或其他错误）时 pending 仍保留，GATE 不 resume，
+            // UIKit 遮罩保持覆盖，保险库不会暴露。
             std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-                let _ = state.lock_if_unlock_epoch(pending_epoch);
-                // 无论锁定成功、代际已变（用户重新解锁）还是硬错误，
-                // 都推进遮罩门控让前端刷新状态；手动移除由 dismiss_if_current 负责。
-                if !GATE.resume() {
-                    return;
+                // 沿用与 lock_if_still_background 相同的有限重试策略。
+                const MAX_ATTEMPTS: u32 = 5;
+                let mut attempt = 0;
+                let outcome;
+                loop {
+                    match state.lock_if_unlock_epoch(pending_epoch) {
+                        Ok(Some(_)) => {
+                            outcome = Ok(());
+                            break;
+                        }
+                        Ok(None) => {
+                            // 代际已变：新解锁已取代旧会话。pending 已在 note_unlocked 清零，
+                            // 本 epoch 对应的会话已不存在，无需再锁。
+                            outcome = Ok(());
+                            break;
+                        }
+                        Err(ref e) if e.code == "LOCK_BUSY" => {
+                            attempt += 1;
+                            if attempt >= MAX_ATTEMPTS {
+                                outcome = Err(());
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        }
+                        Err(_) => {
+                            outcome = Err(());
+                            break;
+                        }
+                    }
                 }
-                if let Some(app) = APP.get() {
-                    let _ = app.emit("haven://mobile-resumed", GATE.current());
+                match outcome {
+                    Ok(()) => {
+                        // 成功或代际已变（会话已被解锁取代）：允许前端恢复显示。
+                        if !GATE.resume() {
+                            return;
+                        }
+                        if let Some(app) = APP.get() {
+                            let _ = app.emit("haven://mobile-resumed", GATE.current());
+                        }
+                    }
+                    Err(()) => {
+                        // 锁定失败：pending 保持原样，GATE 不推进，UIKit 遮罩继续。
+                        // 用户再次进入前台或手动重试时继续清理。
+                    }
                 }
             }));
             return;
