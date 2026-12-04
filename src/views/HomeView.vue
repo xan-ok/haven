@@ -36,6 +36,7 @@ const unavailableMessage = ref("");
 const opening = ref(false);
 const themeCenterOpen = ref(false);
 const mobile = ref(false);
+const recoveryView = ref(null);
 // 移动端进入后台时立即锁定并盖上遮罩，避免任务切换预览暴露保险库内容。
 const privacyCover = ref(false);
 
@@ -47,6 +48,12 @@ let lastActivity = Date.now();
 let lifecycleGeneration = 0;
 let unlistenMobileResume = null;
 let resumeRetryTimer = null;
+// getRandomValues is available on WebKit's custom app scheme.
+const privacyPageId = isTauri()
+  ? Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("")
+  : null;
 
 function resetIdle() {
   lastActivity = Date.now();
@@ -93,19 +100,19 @@ async function refreshStatus() {
   }
 }
 
-function scheduleMobileForegroundRetry(generation, resumeGeneration, nativeEvent) {
+function scheduleMobileForegroundRetry(generation, retries) {
   // 旧流程不得占用当前流程唯一的重试定时器。
-  if (generation !== lifecycleGeneration || resumeRetryTimer !== null) return;
+  if (!retries || generation !== lifecycleGeneration || resumeRetryTimer !== null) return;
   resumeRetryTimer = window.setTimeout(() => {
     resumeRetryTimer = null;
     if (generation === lifecycleGeneration) {
-      void handleMobileForeground(resumeGeneration, nativeEvent);
+      void handleMobileForeground(false, retries - 1);
     }
   }, 300);
 }
 
 /** 前台恢复：以原生生命周期决定的状态刷新界面，再校验代际并移除原生遮罩。 */
-async function handleMobileForeground(nativeGeneration = null, nativeEvent = false) {
+async function handleMobileForeground(nativeEvent = false, retries = 3) {
   // 原生事件本身就是移动平台证据，不受平台信息探测失败影响。
   if (nativeEvent) mobile.value = true;
   if (!mobile.value || !isTauri()) return;
@@ -114,55 +121,58 @@ async function handleMobileForeground(nativeGeneration = null, nativeEvent = fal
     resumeRetryTimer = null;
   }
   const generation = ++lifecycleGeneration;
-  let resumeGeneration = nativeGeneration;
-  privacyCover.value = true;
+  let resumeGeneration = 0;
   try {
-    if (typeof resumeGeneration !== "number") {
-      resumeGeneration = await mobilePrivacyGeneration();
+    resumeGeneration = await mobilePrivacyGeneration(privacyPageId);
+    if (
+      generation !== lifecycleGeneration ||
+      document.visibilityState === "hidden"
+    )
+      return;
+    if (!(resumeGeneration > 0)) {
+      privacyCover.value = false;
+      return;
     }
+    const currentStatus = await getVaultStatus();
     if (
       generation !== lifecycleGeneration ||
-      (!nativeEvent && document.visibilityState === "hidden")
+      document.visibilityState === "hidden"
     )
       return;
-    // 以原生生命周期决定的状态为准：真实后台已由原生侧锁定；
-    // 系统选择器返回时保险库仍为解锁态，此处不得主动锁定。
-    applyStatus(await getVaultStatus());
-    if (
-      generation !== lifecycleGeneration ||
-      (!nativeEvent && document.visibilityState === "hidden")
-    )
-      return;
+    applyStatus(currentStatus);
+    const renderedView = view.value;
+    privacyCover.value = true;
     await nextTick();
-    // nextTick 只提交 Vue DOM；再等待两帧，确保锁定页和 Web 遮罩已参与绘制。
+    // Rendering opportunity only. Native still validates the recovery ticket.
     await new Promise((resolve) => {
       requestAnimationFrame(() => requestAnimationFrame(resolve));
     });
+    const surface = recoveryView.value;
     if (
       generation !== lifecycleGeneration ||
-      (!nativeEvent && document.visibilityState === "hidden")
+      document.visibilityState === "hidden" ||
+      !surface?.isConnected ||
+      surface.dataset.vaultView !== renderedView ||
+      (renderedView === "locked" &&
+        !surface.querySelector("#unlock-title")?.getClientRects().length)
     )
       return;
-    const removed = await dismissMobilePrivacyCover(resumeGeneration);
-    if (
-      removed &&
-      generation === lifecycleGeneration &&
-      (nativeEvent || document.visibilityState !== "hidden")
-    ) {
-      privacyCover.value = false;
-    }
+    const removed = await dismissMobilePrivacyCover(
+      resumeGeneration, currentStatus.state, privacyPageId,
+    );
+    if (removed && generation === lifecycleGeneration) privacyCover.value = false;
+    if (!removed) scheduleMobileForegroundRetry(generation, retries);
   } catch {
-    // 锁定或状态确认失败时继续遮挡并低频重试；重试不得认领更新的原生代际。
-    // 尚未取得代际时保持双层遮罩，等待下一次原生生命周期事件，不自动重新读取。
-    if (typeof resumeGeneration === "number") {
-      scheduleMobileForegroundRetry(generation, resumeGeneration, nativeEvent);
+    // 每次重试从原生重新获取当前页面的恢复凭据，再重新验证界面。
+    if (resumeGeneration > 0) {
+      scheduleMobileForegroundRetry(generation, retries);
     }
   }
 }
 
 /**
  * 移动端生命周期保护：
- * - 原生 sceneDidEnterBackground / applicationDidEnterBackground 才真正 lock
+ * - 原生宿主 Scene 的后台事件登记锁定义务
  * - 这里只做遮罩，避免 iOS 系统 modal（PHPicker、来电等）触发误锁
  */
 async function handleVisibilityChange() {
@@ -179,6 +189,10 @@ async function handleVisibilityChange() {
     return;
   }
   await handleMobileForeground();
+}
+
+function handleForegroundFocus() {
+  if (document.visibilityState === "visible") void handleMobileForeground();
 }
 
 async function handleOpenExisting() {
@@ -263,19 +277,22 @@ onMounted(async () => {
   );
   idleTimer = window.setInterval(checkIdle, IDLE_CHECK_MS);
   document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("focus", handleForegroundFocus);
   // 移动端无法选择外部目录，隐藏「打开已有保险库 / 重新选择位置」。
   mobile.value = mobile.value || Boolean((await getPlatformInfo()).mobile);
-  unlistenMobileResume = await onMobileResumed((event) => {
-    void handleMobileForeground(event.payload, true);
-  });
   await refreshStatus();
+  unlistenMobileResume = await onMobileResumed(() => {
+    void handleMobileForeground(true);
+  });
   // 初始化期间若已经完成前后台切换，也通过当前代际做一次恢复补偿。
   if (mobile.value) await handleMobileForeground();
 });
 
 onBeforeUnmount(() => {
+  lifecycleGeneration += 1;
   ACTIVITY_EVENTS.forEach((name) => window.removeEventListener(name, onActivity));
   document.removeEventListener("visibilitychange", handleVisibilityChange);
+  window.removeEventListener("focus", handleForegroundFocus);
   if (typeof unlistenMobileResume === "function") unlistenMobileResume();
   unlistenMobileResume = null;
   if (resumeRetryTimer !== null) window.clearTimeout(resumeRetryTimer);
@@ -285,7 +302,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="haven-screen">
+  <main ref="recoveryView" class="haven-screen" :data-vault-view="view">
     <div v-if="privacyCover" class="haven-privacy-cover" aria-hidden="true">
       <div class="haven-privacy-cover__inner">
         <div class="haven-mark" aria-hidden="true">

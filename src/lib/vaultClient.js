@@ -82,40 +82,13 @@ export function lockVault() {
 
 /** 系统目录选择器；取消时返回 null。 */
 export async function chooseDirectory(title) {
-  const selected = await withSystemModal(() =>
-    open({ directory: true, multiple: false, title })
-  );
+  const selected = await open({ directory: true, multiple: false, title });
   return typeof selected === "string" ? selected : null;
-}
-
-/**
- * 系统选择器呈现期间告知原生当前处于 modal 状态，避免把界面暂时离开误判为真实后台。
- * 成功、取消或抛错都必须成对调用 exit，否则会永久放宽后台锁定判定。
- */
-async function withSystemModal(run) {
-  if (!isTauri()) return run();
-  try {
-    await invoke("begin_system_modal");
-  } catch {
-    // 原生不支持时保持原有行为，不影响选择结果。
-    return run();
-  }
-  try {
-    return await run();
-  } finally {
-    try {
-      await invoke("exit_system_modal");
-    } catch {
-      // 退出标记失败不应覆盖用户的选择结果。
-    }
-  }
 }
 
 /** FR-38：系统目录选择器，支持多选；取消时返回空数组。 */
 export async function chooseDirectories(title) {
-  const selected = await withSystemModal(() =>
-    open({ directory: true, multiple: true, title })
-  );
+  const selected = await open({ directory: true, multiple: true, title });
   if (Array.isArray(selected)) {
     return selected.filter((path) => typeof path === "string");
   }
@@ -124,9 +97,7 @@ export async function chooseDirectories(title) {
 
 /** 系统文件选择器；取消时返回空数组。 */
 export async function chooseFiles(title) {
-  const selected = await withSystemModal(() =>
-    open({ directory: false, multiple: true, title })
-  );
+  const selected = await open({ directory: false, multiple: true, title });
   if (Array.isArray(selected)) {
     return selected.filter((path) => typeof path === "string");
   }
@@ -141,14 +112,12 @@ export async function chooseFiles(title) {
 export async function chooseMediaFiles(title) {
   const platform = await getPlatformInfo();
   const usePickerMode = platform.mobile && isTauri();
-  const selected = await withSystemModal(() =>
-    open({
-      directory: false,
-      multiple: true,
-      title,
-      ...(usePickerMode ? { pickerMode: "media" } : {}),
-    })
-  );
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    title,
+    ...(usePickerMode ? { pickerMode: "media" } : {}),
+  });
   if (Array.isArray(selected)) {
     return selected.filter((path) => typeof path === "string");
   }
@@ -220,13 +189,13 @@ export function discardMobileExport(operationId) {
 }
 
 /** 前台锁屏已渲染后请求移除原生遮罩；后端返回是否实际移除。 */
-export function dismissMobilePrivacyCover(expected) {
-  return vaultCommand("dismiss_mobile_privacy_cover", { expected });
+export function dismissMobilePrivacyCover(expected, renderedState, pageId) {
+  return vaultCommand("dismiss_mobile_privacy_cover", { expected, renderedState, pageId });
 }
 
 /** Web 可见性回退路径获取当前原生代际，不能由旧请求自行认领新代际。 */
-export function mobilePrivacyGeneration() {
-  return vaultCommand("mobile_privacy_generation");
+export function mobilePrivacyGeneration(pageId) {
+  return vaultCommand("mobile_privacy_generation", { pageId });
 }
 
 /** 原生 Resumed 只触发恢复流程，不会直接移除遮罩。 */

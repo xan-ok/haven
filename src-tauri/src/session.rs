@@ -560,11 +560,41 @@ impl AppState {
         self.session().take_status()
     }
 
+    /// Check the reveal conditions without consuming a notice or waiting for I/O on UIKit.
+    #[cfg(target_os = "ios")]
+    pub fn with_ios_privacy_status<T>(
+        &self,
+        check: impl FnOnce(u64, &'static str) -> T,
+    ) -> Option<T> {
+        let _operation = self.inner.operation.try_lock().ok()?;
+        let session = self.inner.session.try_lock().ok()?;
+        let state = if session.is_unlocked() {
+            "unlocked"
+        } else if session.unavailable.is_some() {
+            "unavailable"
+        } else if session.vault_dir.is_some() {
+            "locked"
+        } else {
+            "uninitialized"
+        };
+        Some(check(self.unlock_epoch(), state))
+    }
+
     /// 创建保险库。成功后会直接进入已解锁状态。
+    #[cfg(any(not(target_os = "ios"), test))]
     pub fn create_vault(
         &self,
         parent: PathBuf,
         password: String,
+    ) -> Result<VaultStatus, VaultError> {
+        self.create_vault_checked(parent, password, || true)
+    }
+
+    pub fn create_vault_checked(
+        &self,
+        parent: PathBuf,
+        password: String,
+        can_unlock: impl Fn() -> bool,
     ) -> Result<VaultStatus, VaultError> {
         let _operation = self.operation();
         let password = Zeroizing::new(password);
@@ -585,16 +615,17 @@ impl AppState {
             }
         }
 
-        // 在此处先分配新的解锁代际，标记“本次解锁操作已开始”。
-        // 若 App 在后续 Argon2id / 文件写入期间进入后台，后台事件捕获的是旧 epoch，
-        // 当解锁完成后 epoch 已推进，后台任务会正确锁定这个新完成的会话。
-        self.note_unlocked();
+        // Argon2id 前分配代际，使后台事件能绑定正在开始的解锁。
+        self.begin_unlock_attempt(&can_unlock)?;
 
         let (vault_dir, master_key) = vault::create_vault_dir(&parent, &password)?;
         file_store::prepare_vault(&vault_dir, &master_key)?;
         let fingerprint = vault::identity_fingerprint(&vault::read_metadata(&vault_dir)?);
 
         let mut session = self.session();
+        if !can_unlock() {
+            return Err(VaultError::lock_busy());
+        }
         // 退出闸门：检查与写入都在同一个 session 守卫内完成，期间不释放锁。
         // 拒绝时已创建的保险库目录保留，但不得提交解锁状态或持久化位置。
         if self.inner.exiting.load(Ordering::SeqCst) {
@@ -646,7 +677,16 @@ impl AppState {
     }
 
     /// 使用主密码解锁。只有认证成功才会把主密钥写入会话。
+    #[cfg(any(not(target_os = "ios"), test))]
     pub fn unlock_vault(&self, password: String) -> Result<VaultStatus, VaultError> {
+        self.unlock_vault_checked(password, || true)
+    }
+
+    pub fn unlock_vault_checked(
+        &self,
+        password: String,
+        can_unlock: impl Fn() -> bool,
+    ) -> Result<VaultStatus, VaultError> {
         let _operation = self.operation();
         let password = Zeroizing::new(password);
 
@@ -667,15 +707,17 @@ impl AppState {
         let metadata = vault::read_metadata(&vault_dir)?;
         let fingerprint = vault::identity_fingerprint(&metadata);
 
-        // 先分配新的解锁代际，标记“本次解锁操作已开始”。Argon2id 期间进入后台的
-        // 事件会捕获旧 epoch；解锁完成后 epoch 已推进，后台任务据此锁定新会话。
-        self.note_unlocked();
+        // Argon2id 前分配代际，使后台事件能绑定正在开始的解锁。
+        self.begin_unlock_attempt(&can_unlock)?;
 
         let master_key = vault::unlock_vault_dir(&vault_dir, &password)?;
         // 清理上次异常退出留下的临时数据；绝不删除未被索引确认的密文。
         file_store::prepare_vault(&vault_dir, &master_key)?;
 
         let mut session = self.session();
+        if !can_unlock() {
+            return Err(VaultError::lock_busy());
+        }
         // 退出闸门：拒绝时未提交的本地主密钥随 `Zeroizing` 离开作用域清零，
         // 且不会执行后续的索引恢复副作用。
         if self.inner.exiting.load(Ordering::SeqCst) {
@@ -713,8 +755,16 @@ impl AppState {
         self.inner.pending_lock_epoch.store(0, Ordering::SeqCst);
     }
 
+    fn begin_unlock_attempt(&self, can_unlock: impl FnOnce() -> bool) -> Result<(), VaultError> {
+        if !can_unlock() {
+            return Err(VaultError::lock_busy());
+        }
+        self.note_unlocked();
+        Ok(())
+    }
+
     /// 记录后台锁定任务耗尽重试后的待锁定会话代际。
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(test)]
     pub fn mark_pending_lock(&self, epoch: u64) {
         self.inner.pending_lock_epoch.store(epoch, Ordering::SeqCst);
     }
@@ -734,7 +784,7 @@ impl AppState {
     }
 
     /// 当前待锁定的会话代际；0 表示无待锁定。只读，不改变状态。
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(test)]
     pub fn pending_lock_epoch(&self) -> u64 {
         self.inner.pending_lock_epoch.load(Ordering::SeqCst)
     }
@@ -1296,18 +1346,19 @@ mod tests {
         (temp, state)
     }
 
-    /// 模拟原生后台事件：只有生命周期判定要求锁定时，才在事件瞬间捕获代际。
-    fn background_lock_epoch(state: &AppState, in_modal: bool, app_state: isize) -> Option<u64> {
-        if !crate::ios_privacy::should_lock_on_background(in_modal, app_state) {
-            return None;
-        }
-        Some(state.unlock_epoch())
+    #[test]
+    fn revoked_unlock_request_does_not_advance_epoch() {
+        let (_temp, state) = lifecycle_state();
+        let epoch = state.unlock_epoch();
+        let error = state.begin_unlock_attempt(|| false).unwrap_err();
+        assert_eq!(error.code, "LOCK_BUSY");
+        assert_eq!(state.unlock_epoch(), epoch);
     }
 
     #[test]
     fn real_background_locks_even_when_user_returns_immediately() {
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("真实后台必须请求锁定");
+        let epoch = state.unlock_epoch();
         // 用户立即回到前台：未重新解锁，代际不变。
         // 旧实现用 GATE.is_active() 判断，会在这一刻放弃锁定。
         assert_eq!(state.unlock_epoch(), epoch);
@@ -1319,7 +1370,7 @@ mod tests {
     #[test]
     fn delayed_foreground_return_still_locks() {
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("must lock");
+        let epoch = state.unlock_epoch();
         // 返回前台被拖后，代际仍未变化，锁定任务必须照常执行。
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(state.unlock_epoch(), epoch);
@@ -1330,7 +1381,7 @@ mod tests {
     #[test]
     fn stale_background_task_cannot_lock_a_new_session() {
         let (_temp, state) = lifecycle_state();
-        let stale = background_lock_epoch(&state, false, 2).expect("must lock");
+        let stale = state.unlock_epoch();
         // 本次后台锁定完成。
         assert!(state.lock_if_unlock_epoch(stale).expect("lock").is_some());
         assert_eq!(state.status().state, "locked");
@@ -1353,34 +1404,6 @@ mod tests {
                 .expect("new task")
                 .is_some()
         );
-        assert_eq!(state.status().state, "locked");
-    }
-
-    #[test]
-    fn system_selector_presentation_does_not_lock() {
-        let (_temp, state) = lifecycle_state();
-        // 选择器正常呈现时 App 只是 inactive，不得产生后台锁定请求。
-        assert_eq!(background_lock_epoch(&state, true, 1), None);
-        // 即便系统把状态读成 active，同样不得锁定。
-        assert_eq!(background_lock_epoch(&state, true, 0), None);
-        assert_eq!(state.status().state, "unlocked");
-    }
-
-    #[test]
-    fn cancelled_selector_does_not_lock() {
-        let (_temp, state) = lifecycle_state();
-        // 选择器打开后取消返回：期间的后台回调都按 modal 处理。
-        assert_eq!(background_lock_epoch(&state, true, 1), None);
-        // 没有生成本次锁定请求，会话保持解锁。
-        assert_eq!(state.status().state, "unlocked");
-    }
-
-    #[test]
-    fn switching_to_another_app_during_selector_locks() {
-        let (_temp, state) = lifecycle_state();
-        // 选择器呈现期间用户主动切到其他 App：applicationState == 2。
-        let epoch = background_lock_epoch(&state, true, 2).expect("must lock");
-        assert!(state.lock_if_unlock_epoch(epoch).expect("lock").is_some());
         assert_eq!(state.status().state, "locked");
     }
 
@@ -1434,7 +1457,7 @@ mod tests {
         // 第一次解锁 → 第一次后台事件 → 后台任务捕获当时的 epoch。
         simulate_unlock(&state);
         let first_epoch = state.unlock_epoch();
-        let stale = background_lock_epoch(&state, false, 2).expect("bg");
+        let stale = state.unlock_epoch();
 
         // 用户手动 lock 再 unlock，会话代际被 note_unlocked 推进。
         state.lock().expect("manual lock");
@@ -1453,7 +1476,7 @@ mod tests {
     #[test]
     fn lock_busy_is_truly_triggered_then_retry_succeeds_after_task_finishes() {
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        let epoch = state.unlock_epoch();
         assert_eq!(state.status().state, "unlocked");
 
         // ① 持有 gate permit，让 lock_locked → wait_idle 因超时而返回 false（LOCK_BUSY）。
@@ -1492,7 +1515,7 @@ mod tests {
     #[test]
     fn lock_busy_preserves_pending_until_retry_succeeds() {
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        let epoch = state.unlock_epoch();
 
         // 第一次就 LOCK_BUSY，mark pending。
         let _permit = state.inner.gate.begin().expect("permit");
@@ -1519,7 +1542,7 @@ mod tests {
     #[test]
     fn note_unlocked_clears_stale_pending() {
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        let epoch = state.unlock_epoch();
         state.mark_pending_lock(epoch);
         assert_eq!(state.pending_lock_epoch(), epoch);
 
@@ -1535,7 +1558,7 @@ mod tests {
     #[test]
     fn resume_lock_success_clears_pending() {
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        let epoch = state.unlock_epoch();
         state.mark_pending_lock(epoch);
         assert_eq!(state.pending_lock_epoch(), epoch);
 
@@ -1553,7 +1576,7 @@ mod tests {
     #[test]
     fn resume_lock_failure_keeps_pending_and_prevents_gate_resume() {
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        let epoch = state.unlock_epoch();
         state.mark_pending_lock(epoch);
 
         // 恢复前台但有长任务在跑 → LOCK_BUSY（短 timeout）。
@@ -1572,7 +1595,7 @@ mod tests {
     #[test]
     fn clear_pending_only_matches_same_epoch() {
         let (_temp, state) = lifecycle_state();
-        let epoch_a = background_lock_epoch(&state, false, 2).expect("a");
+        let epoch_a = state.unlock_epoch();
         state.mark_pending_lock(epoch_a);
 
         // 错误的 epoch 不能清。
@@ -1591,7 +1614,7 @@ mod tests {
         // 模拟后台任务遇到硬错误（VAULT_UNAVAILABLE、状态损坏等）。
         // 此时任务已在 ios_privacy.rs 里 mark_pending_lock(epoch) 再 return。
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        let epoch = state.unlock_epoch();
 
         // 模拟硬错误分支留下的 pending（同 lock_if_still_background Err(_) 的行为）。
         state.mark_pending_lock(epoch);
@@ -1618,7 +1641,7 @@ mod tests {
         // 硬错误留下 pending → 用户重新解锁（会话代际被推进） →
         // 旧 pending 被 note_unlocked 清掉，不会锁掉新会话。
         let (_temp, state) = lifecycle_state();
-        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        let epoch = state.unlock_epoch();
         state.mark_pending_lock(epoch);
 
         simulate_unlock(&state); // note_unlocked 自动清 pending

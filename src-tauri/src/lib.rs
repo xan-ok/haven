@@ -288,7 +288,16 @@ async fn create_vault(
     password: String,
 ) -> Result<VaultStatus, VaultError> {
     let state = state.inner().clone();
+    #[cfg(target_os = "ios")]
+    let ticket = ios_privacy::session_change_ticket();
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "ios")]
+        {
+            state.create_vault_checked(PathBuf::from(parent_dir), password, || {
+                ticket.is_some() && ios_privacy::session_change_ticket() == ticket
+            })
+        }
+        #[cfg(not(target_os = "ios"))]
         state.create_vault(PathBuf::from(parent_dir), password)
     })
     .await
@@ -297,6 +306,8 @@ async fn create_vault(
 
 #[tauri::command]
 fn open_vault(state: tauri::State<'_, AppState>, dir: String) -> Result<VaultStatus, VaultError> {
+    #[cfg(target_os = "ios")]
+    ios_privacy::session_change_ticket().ok_or_else(VaultError::lock_busy)?;
     state.open_vault(PathBuf::from(dir))
 }
 
@@ -306,9 +317,20 @@ async fn unlock_vault(
     password: String,
 ) -> Result<VaultStatus, VaultError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || state.unlock_vault(password))
-        .await
-        .map_err(|_| VaultError::internal())?
+    #[cfg(target_os = "ios")]
+    let ticket = ios_privacy::session_change_ticket();
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "ios")]
+        {
+            state.unlock_vault_checked(password, || {
+                ticket.is_some() && ios_privacy::session_change_ticket() == ticket
+            })
+        }
+        #[cfg(not(target_os = "ios"))]
+        state.unlock_vault(password)
+    })
+    .await
+    .map_err(|_| VaultError::internal())?
 }
 
 #[tauri::command]
@@ -326,13 +348,23 @@ async fn lock_vault(state: tauri::State<'_, AppState>) -> Result<VaultStatus, Va
 #[tauri::command]
 async fn dismiss_mobile_privacy_cover(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     expected: u64,
+    rendered_state: String,
+    page_id: String,
 ) -> Result<bool, VaultError> {
     #[cfg(target_os = "ios")]
     {
+        if window.label() != "main" || page_id.len() != 32 {
+            return Ok(false);
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         app.run_on_main_thread(move || {
-            let _ = sender.send(ios_privacy::dismiss_if_current(expected));
+            let _ = sender.send(ios_privacy::dismiss_if_current(
+                expected,
+                &rendered_state,
+                &page_id,
+            ));
         })
         .map_err(|_| VaultError::internal())?;
         tauri::async_runtime::spawn_blocking(move || receiver.recv())
@@ -343,33 +375,37 @@ async fn dismiss_mobile_privacy_cover(
 
     #[cfg(not(target_os = "ios"))]
     {
-        let _ = (app, expected);
+        let _ = (app, window, expected, rendered_state, page_id);
         Ok(true)
     }
 }
 
-/// 前端打开系统选择器（相册 / 文件）前调用；仅 iOS 生效。
-#[tauri::command]
-fn begin_system_modal() {
-    ios_privacy::begin_system_modal();
-}
-
-/// 系统选择器结束后调用，与 `begin_system_modal` 成对；仅 iOS 生效。
-#[tauri::command]
-fn exit_system_modal() {
-    ios_privacy::exit_system_modal();
-}
-
 /// Web visibilitychange 回退路径在恢复开始时获取当前原生代际。
 #[tauri::command]
-fn mobile_privacy_generation() -> u64 {
+async fn mobile_privacy_generation(
+    window: tauri::WebviewWindow,
+    page_id: String,
+) -> Result<u64, VaultError> {
     #[cfg(target_os = "ios")]
     {
-        ios_privacy::generation()
+        if window.label() != "main" || page_id.len() != 32 {
+            return Ok(0);
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        window
+            .run_on_main_thread(move || {
+                let _ = sender.send(ios_privacy::generation(&page_id));
+            })
+            .map_err(|_| VaultError::internal())?;
+        tauri::async_runtime::spawn_blocking(move || receiver.recv())
+            .await
+            .map_err(|_| VaultError::internal())?
+            .map_err(|_| VaultError::internal())
     }
     #[cfg(not(target_os = "ios"))]
     {
-        0
+        let _ = (window, page_id);
+        Ok(0)
     }
 }
 
@@ -382,17 +418,22 @@ async fn import_files(
     let state = state.inner().clone();
     let cleanup_handle = app.clone();
     let cleanup_paths = paths.clone();
+    #[cfg(target_os = "ios")]
+    let ticket = ios_privacy::session_change_ticket();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "ios")]
+        if ticket.is_none() || ios_privacy::session_change_ticket() != ticket {
+            return Err(VaultError::lock_busy());
+        }
         state.import_files(paths, &|progress| {
             // 事件只包含当前文件名与阶段，用于真实进度展示，不写入日志。
             let _ = app.emit(IMPORT_PROGRESS_EVENT, progress);
         })
     })
-    .await
-    .map_err(|_| VaultError::internal())?;
+    .await;
     // 成功、失败与取消都清理选择器产生的沙盒副本；桌面端为空操作。
     cleanup_picked_copies(&cleanup_handle, &cleanup_paths);
-    result
+    result.map_err(|_| VaultError::internal())?
 }
 
 #[tauri::command]
@@ -759,20 +800,6 @@ pub fn run() {
                 )?;
             }
 
-            // 原生保护是 iOS 启动前提；任一安装或注册失败都必须失败关闭。
-            #[cfg(target_os = "ios")]
-            {
-                if !ios_privacy::install(app.handle()) {
-                    return Err("native privacy lifecycle unavailable".into());
-                }
-                let webview = app
-                    .get_webview_window("main")
-                    .ok_or("native privacy webview unavailable")?;
-                webview
-                    .with_webview(|platform| ios_privacy::register_webview(&platform))
-                    .map_err(|_| "native privacy webview registration failed")?;
-            }
-
             // 移动端启动时补偿上次异常终止遗留的导出明文；只处理专用目录。
             #[cfg(mobile)]
             match app.path().document_dir() {
@@ -798,6 +825,19 @@ pub fn run() {
                 app_data_dir,
             );
             app.manage(state.clone());
+            // Register Session before lifecycle callbacks can capture an unlock epoch.
+            #[cfg(target_os = "ios")]
+            {
+                if !ios_privacy::install(app.handle()) {
+                    return Err("native privacy lifecycle unavailable".into());
+                }
+                let webview = app
+                    .get_webview_window("main")
+                    .ok_or("native privacy webview unavailable")?;
+                webview
+                    .with_webview(|platform| ios_privacy::register_webview(&platform))
+                    .map_err(|_| "native privacy webview registration failed")?;
+            }
             #[cfg(desktop)]
             install_menu(app.handle())?;
             // 启动恢复在后台执行，不阻塞窗口显示；进度不可取消，失败静默。
@@ -809,8 +849,6 @@ pub fn run() {
             platform_info,
             dismiss_mobile_privacy_cover,
             mobile_privacy_generation,
-            begin_system_modal,
-            exit_system_modal,
             prepare_mobile_export,
             discard_mobile_export,
             backup_vault_archive,
