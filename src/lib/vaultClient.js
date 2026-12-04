@@ -209,6 +209,16 @@ export function backupVaultArchive() {
   return vaultCommand("backup_vault_archive");
 }
 
+/** Save an already staged iOS backup; return verified bytes or null on cancel. */
+export function saveMobileBackupArchive(operationId) {
+  return vaultCommand("save_mobile_backup_archive", { operationId });
+}
+
+/** Verify a Files export that iOS did not allow Haven to read directly. */
+export function confirmMobileBackupArchive(operationId) {
+  return vaultCommand("confirm_mobile_backup_archive", { operationId });
+}
+
 /** 移动端恢复：解包归档、校验主密码后恢复。 */
 export function restoreVaultArchive(archivePath, password) {
   return vaultCommand("restore_vault_archive", { archivePath, password });

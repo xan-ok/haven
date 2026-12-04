@@ -199,9 +199,11 @@ async fn backup_vault_archive(
             let mut file = vault::create_private_file(&target)?;
             archive::pack_dir(&backup_dir, &mut file)?;
             file.sync_all().map_err(|_| VaultError::disk())?;
-            let size = std::fs::metadata(&target)
-                .map(|meta| meta.len())
-                .unwrap_or(0);
+            let size = file.metadata().map_err(|_| VaultError::disk())?.len();
+            if size == 0 {
+                return Err(archive::archive_invalid());
+            }
+            operation.mark_backup_ready()?;
             Ok(BackupArchive {
                 operation_id: operation.id.clone(),
                 name,
@@ -215,6 +217,75 @@ async fn backup_vault_archive(
             let _ = mobile_export::discard_operation(&documents, &operation.id);
         }
         outcome
+    })
+    .await
+    .map_err(|_| VaultError::internal())?
+}
+
+/// Pass the full Documents-relative staged path through the Rust dialog builder.
+/// The JavaScript save command neither accepts fileName nor preserves a nested
+/// path in defaultPath on mobile.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+async fn save_mobile_backup_archive(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<Option<u64>, VaultError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let documents = app.path().document_dir().map_err(|_| VaultError::disk())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dialog_path, expected_bytes) =
+            mobile_export::prepared_backup(&documents, &operation_id)?;
+        let Some(destination) = app
+            .dialog()
+            .file()
+            .set_title("保存加密备份")
+            .set_file_name(dialog_path)
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let destination = destination
+            .into_path()
+            .map_err(|_| mobile_export::unconfirmed_backup())?;
+        mobile_export::confirm_saved_backup(&documents, &destination, expected_bytes).map(Some)
+    })
+    .await
+    .map_err(|_| VaultError::internal())?
+}
+
+/// Export callback URLs from third-party providers can be non-readable by
+/// design. The user can grant read access to the saved file as a sandbox copy.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+async fn confirm_mobile_backup_archive(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<Option<u64>, VaultError> {
+    use tauri_plugin_dialog::{DialogExt, FileAccessMode, PickerMode};
+
+    let documents = app.path().document_dir().map_err(|_| VaultError::disk())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mobile_export::prepared_backup(&documents, &operation_id)?;
+        let dialog = app.dialog();
+        let Some(picked) = dialog
+            .file()
+            .set_title("选择刚保存的备份归档")
+            .set_picker_mode(PickerMode::Document)
+            .set_file_access_mode(FileAccessMode::Copy)
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let picked = picked
+            .into_path()
+            .map_err(|_| mobile_export::unconfirmed_backup())?;
+        let result = mobile_export::confirm_reselected_backup(&documents, &operation_id, &picked);
+        if let Some(picked) = picked.to_str() {
+            cleanup_picked_copies(&app, &[picked.to_owned()]);
+        }
+        result.map(Some)
     })
     .await
     .map_err(|_| VaultError::internal())?
@@ -237,7 +308,18 @@ async fn restore_vault_archive(
     let app_data = app.path().app_data_dir().map_err(|_| VaultError::disk())?;
     tauri::async_runtime::spawn_blocking(move || {
         let source = PathBuf::from(&archive_path);
-        let mut file = std::fs::File::open(&source).map_err(|_| VaultError::disk())?;
+        // Preserve literal '%' characters in an already decoded picker path.
+        #[cfg(target_os = "ios")]
+        let source = if source.is_absolute() {
+            source
+        } else {
+            let normalized = file_store::normalize_input_path(&archive_path);
+            if !normalized.is_absolute() {
+                return Err(archive::archive_invalid());
+            }
+            normalized
+        };
+        let mut file = archive::open_for_restore(&source)?;
         let unpack_dir = app_data.join(format!(
             ".restore-{}",
             vault::random_suffix().unwrap_or_else(|_| "tmp".to_string())
@@ -852,6 +934,10 @@ pub fn run() {
             prepare_mobile_export,
             discard_mobile_export,
             backup_vault_archive,
+            #[cfg(target_os = "ios")]
+            save_mobile_backup_archive,
+            #[cfg(target_os = "ios")]
+            confirm_mobile_backup_archive,
             restore_vault_archive,
             create_vault,
             open_vault,

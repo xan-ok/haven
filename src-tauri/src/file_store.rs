@@ -1808,7 +1808,7 @@ fn scan_failure(path: &Path, error: VaultError) -> FailedFile {
 ///
 /// iOS 上 Swift `URL` 序列化为 JSON 时可能保留 `file://` 前缀和 percent-encoding。
 /// 桌面端直接传 `/Users/...` 这样的纯路径。本函数处理两种情况。
-fn normalize_input_path(raw: &str) -> PathBuf {
+pub(crate) fn normalize_input_path(raw: &str) -> PathBuf {
     let stripped = if let Some(rest) = raw.strip_prefix("file://") {
         // file:///var/... → /var/...；注意 iOS 上 host 为空时前面是 triple slash
         if let Some(host_end) = rest.find('/') {

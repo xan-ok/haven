@@ -22,7 +22,7 @@ const MAX_ENTRIES: u64 = 100_000;
 const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024 * 1024;
 
-fn archive_invalid() -> VaultError {
+pub(crate) fn archive_invalid() -> VaultError {
     VaultError::new("ARCHIVE_INVALID", "备份归档已损坏或格式不受支持。")
 }
 
@@ -32,6 +32,22 @@ fn archive_limit() -> VaultError {
 
 fn archive_io() -> VaultError {
     VaultError::new("ARCHIVE_IO", "读写备份归档失败，请重试。")
+}
+
+/// Reject an empty or non-regular selection before creating a staging directory.
+pub(crate) fn open_for_restore(path: &Path) -> Result<File, VaultError> {
+    let file = crate::backup::open_regular_file(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            archive_invalid()
+        } else {
+            archive_io()
+        }
+    })?;
+    let metadata = file.metadata().map_err(|_| archive_io())?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(archive_invalid());
+    }
+    Ok(file)
 }
 
 fn account_file_size(total_size: &mut u64, size: u64) -> Result<(), VaultError> {
@@ -360,6 +376,31 @@ mod tests {
         let err = unpack_to(&mut Cursor::new(buffer), &dest).expect_err("must reject");
         assert_eq!(err.code, "ARCHIVE_INVALID");
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn zero_byte_restore_selection_is_invalid_before_unpacking() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let archive = directory.path().join("empty.havenbak");
+        fs::File::create(&archive).expect("empty file");
+        assert_eq!(
+            open_for_restore(&archive).expect_err("empty archive").code,
+            "ARCHIVE_INVALID"
+        );
+        let source = directory.path().join("真实 备份.havenbak");
+        fs::write(&source, b"bad archive").expect("test file");
+        let raw = format!(
+            "file://{}/%E7%9C%9F%E5%AE%9E%20%E5%A4%87%E4%BB%BD.havenbak",
+            directory.path().to_string_lossy(),
+        );
+        let path = crate::file_store::normalize_input_path(&raw);
+        let mut archive = open_for_restore(&path).expect("picker URL resolved");
+        assert_eq!(
+            unpack_to(&mut archive, directory.path())
+                .expect_err("corrupt archive")
+                .code,
+            "ARCHIVE_INVALID"
+        );
     }
 
     #[test]

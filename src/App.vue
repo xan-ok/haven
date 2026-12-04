@@ -14,6 +14,9 @@ const platform = ref(isTauri() ? null : { os: "web" });
 if (isTauri()) void getPlatformInfo().then((info) => { platform.value = info; });
 const ios = computed(() => isIosPlatform(platform.value));
 const iosDefault = computed(() => ios.value && activeTheme.value.id === DEFAULT_THEME_ID);
+const messageContainerStyle = computed(() =>
+  ios.value ? { top: "calc(env(safe-area-inset-top, 0px) + 12px)" } : undefined,
+);
 </script>
 
 <template>
@@ -23,7 +26,7 @@ const iosDefault = computed(() => ios.value && activeTheme.value.id === DEFAULT_
     :locale="zhCN"
     :date-locale="dateZhCN"
   >
-    <n-message-provider>
+    <n-message-provider :container-style="messageContainerStyle">
       <IosShell v-if="ios" :dark-default="iosDefault" />
       <HomeView v-else-if="platform" />
     </n-message-provider>

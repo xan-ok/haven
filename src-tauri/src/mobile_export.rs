@@ -12,6 +12,7 @@ use crate::vault::{self, VaultError};
 
 const EXPORTS_DIR: &str = "mobile-exports";
 const OPERATION_ID_LEN: usize = 16;
+const BACKUP_READY_MARKER: &str = ".haven-backup-ready";
 
 pub struct ExportOperation {
     pub id: String,
@@ -22,6 +23,11 @@ impl ExportOperation {
     /// tauri-plugin-dialog 的 iOS `save` 以该相对路径解析 Documents 下的源文件。
     pub fn dialog_path(&self, file_name: &str) -> String {
         format!("{EXPORTS_DIR}/{}/{file_name}", self.id)
+    }
+
+    pub fn mark_backup_ready(&self) -> Result<(), VaultError> {
+        vault::create_private_file(&self.directory.join(BACKUP_READY_MARKER))?;
+        Ok(())
     }
 }
 
@@ -82,6 +88,148 @@ pub fn create_operation(documents: &Path) -> Result<ExportOperation, VaultError>
         }
     }
     Err(VaultError::disk())
+}
+
+/// Resolve a prepared backup using only a Rust-generated operation ID. Files
+/// staged by the ordinary single-file export command are never backup sources.
+#[cfg(any(target_os = "ios", test))]
+pub fn prepared_backup(documents: &Path, id: &str) -> Result<(String, u64), VaultError> {
+    if !valid_operation_id(id) {
+        return Err(rejected());
+    }
+    let root = root(documents);
+    let directory = root.join(id);
+    for path in [&root, &directory] {
+        if !fs::symlink_metadata(path).map_err(|_| rejected())?.is_dir() {
+            return Err(rejected());
+        }
+    }
+    let marker = directory.join(BACKUP_READY_MARKER);
+    if !fs::symlink_metadata(marker)
+        .map_err(|_| rejected())?
+        .is_file()
+    {
+        return Err(rejected());
+    }
+    let mut archive = None;
+    for entry in fs::read_dir(&directory).map_err(|_| rejected())? {
+        let entry = entry.map_err(|_| rejected())?;
+        let name = entry.file_name();
+        if name == BACKUP_READY_MARKER {
+            continue;
+        }
+        let name = name.to_str().ok_or_else(rejected)?;
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|_| rejected())?;
+        if archive.is_some()
+            || !name.ends_with(".havenbak")
+            || !metadata.is_file()
+            || metadata.len() == 0
+        {
+            return Err(rejected());
+        }
+        archive = Some((format!("{EXPORTS_DIR}/{id}/{name}"), metadata.len()));
+    }
+    archive.ok_or_else(rejected)
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub fn unconfirmed_backup() -> VaultError {
+    VaultError::new(
+        "BACKUP_SAVE_UNCONFIRMED",
+        "无法确认备份完整保存，请检查归档后重试。",
+    )
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn reselect_backup() -> VaultError {
+    VaultError::new(
+        "BACKUP_SAVE_RESELECT_REQUIRED",
+        "系统未允许直接读取保存位置，请选回刚保存的归档进行校验。",
+    )
+}
+
+/// The system picker returning a URL is not proof that the destination contains
+/// the archive. Reject missing, empty, or partial files instead of reporting success.
+#[cfg(any(target_os = "ios", test))]
+pub fn confirm_saved_backup(
+    documents: &Path,
+    path: &Path,
+    expected_bytes: u64,
+) -> Result<u64, VaultError> {
+    if !path.is_absolute() {
+        return Err(unconfirmed_backup());
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::PermissionDenied => reselect_backup(),
+        _ => unconfirmed_backup(),
+    })?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() != expected_bytes {
+        return Err(unconfirmed_backup());
+    }
+    // The staged source will be discarded even if the user picked its folder.
+    let staging = fs::canonicalize(root(documents)).map_err(|_| unconfirmed_backup())?;
+    let destination = fs::canonicalize(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::PermissionDenied => reselect_backup(),
+        _ => unconfirmed_backup(),
+    })?;
+    if destination.starts_with(staging) {
+        return Err(unconfirmed_backup());
+    }
+    Ok(metadata.len())
+}
+
+/// Verify the system-imported copy when the original export URL is inaccessible.
+/// Count equality alone cannot authenticate a user-selected file. Compare the
+/// actual encrypted bytes in bounded chunks without adding a new archive format.
+#[cfg(any(target_os = "ios", test))]
+pub fn confirm_reselected_backup(
+    documents: &Path,
+    id: &str,
+    picked_copy: &Path,
+) -> Result<u64, VaultError> {
+    use std::io::Read;
+
+    let (source, bytes) = prepared_backup(documents, id)?;
+    let canonical_copy = fs::canonicalize(picked_copy).map_err(|_| unconfirmed_backup())?;
+    let staging = fs::canonicalize(root(documents)).map_err(|_| unconfirmed_backup())?;
+    if canonical_copy.starts_with(staging) {
+        return Err(unconfirmed_backup());
+    }
+    let mut source = crate::backup::open_regular_file(&documents.join(source))
+        .map_err(|_| unconfirmed_backup())?;
+    let mut copy =
+        crate::backup::open_regular_file(picked_copy).map_err(|_| unconfirmed_backup())?;
+    if copy.metadata().map_err(|_| unconfirmed_backup())?.len() != bytes {
+        return Err(unconfirmed_backup());
+    }
+
+    let mut left = [0u8; 32 * 1024];
+    let mut right = [0u8; 32 * 1024];
+    let mut remaining = bytes;
+    while remaining > 0 {
+        let amount = remaining.min(left.len() as u64) as usize;
+        source
+            .read_exact(&mut left[..amount])
+            .map_err(|_| unconfirmed_backup())?;
+        copy.read_exact(&mut right[..amount])
+            .map_err(|_| unconfirmed_backup())?;
+        if left[..amount] != right[..amount] {
+            return Err(unconfirmed_backup());
+        }
+        remaining -= amount as u64;
+    }
+    if source
+        .read(&mut left[..1])
+        .map_err(|_| unconfirmed_backup())?
+        != 0
+        || copy
+            .read(&mut right[..1])
+            .map_err(|_| unconfirmed_backup())?
+            != 0
+    {
+        return Err(unconfirmed_backup());
+    }
+    Ok(bytes)
 }
 
 /// 按操作 ID 删除一次导出的整个暂存目录；不存在视为已清理。
@@ -153,6 +301,69 @@ mod tests {
         let operation = create_operation(documents).expect("operation");
         fs::write(operation.directory.join("plain.txt"), content).expect("write plain");
         operation
+    }
+
+    #[test]
+    fn only_a_ready_nonempty_backup_resolves_to_its_full_picker_path() {
+        let documents = tempfile::tempdir().expect("documents");
+        let operation = create_operation(documents.path()).expect("operation");
+        let name = "Haven-备份-1.havenbak";
+        let archive = operation.directory.join(name);
+        fs::write(&archive, b"encrypted archive").expect("test archive");
+        assert!(prepared_backup(documents.path(), &operation.id).is_err());
+        operation.mark_backup_ready().expect("ready");
+        assert_eq!(
+            prepared_backup(documents.path(), &operation.id).expect("prepared"),
+            (operation.dialog_path(name), 17)
+        );
+        fs::write(archive, []).expect("empty archive");
+        assert!(prepared_backup(documents.path(), &operation.id).is_err());
+        assert!(prepared_backup(documents.path(), "../outside").is_err());
+    }
+
+    #[test]
+    fn save_result_requires_a_nonempty_complete_file_outside_staging() {
+        let documents = tempfile::tempdir().expect("documents");
+        let staging = create_plain_operation(documents.path(), b"sample");
+        let destination = documents.path().join("saved.havenbak");
+        assert_eq!(
+            confirm_saved_backup(documents.path(), &destination, 6)
+                .expect_err("unavailable destination")
+                .code,
+            "BACKUP_SAVE_RESELECT_REQUIRED",
+        );
+        fs::write(&destination, []).expect("empty destination");
+        assert!(confirm_saved_backup(documents.path(), &destination, 6).is_err());
+        fs::write(&destination, b"part").expect("partial destination");
+        assert!(confirm_saved_backup(documents.path(), &destination, 6).is_err());
+        fs::write(&destination, b"sample").expect("saved backup");
+        assert_eq!(
+            confirm_saved_backup(documents.path(), &destination, 6).expect("confirmed"),
+            6,
+        );
+        assert!(
+            confirm_saved_backup(documents.path(), &staging.directory.join("plain.txt"), 6,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reselected_copy_must_match_exact_contents_and_not_be_staging() {
+        let documents = tempfile::tempdir().expect("documents");
+        let operation = create_operation(documents.path()).expect("operation");
+        let source = operation.directory.join("Haven-备份-1.havenbak");
+        let picked = documents.path().join("picked.havenbak");
+        fs::write(&source, b"abcdef").expect("archive");
+        operation.mark_backup_ready().expect("ready");
+        assert!(confirm_reselected_backup(documents.path(), &operation.id, &source).is_err());
+
+        fs::write(&picked, b"abcdeg").expect("wrong file of same size");
+        assert!(confirm_reselected_backup(documents.path(), &operation.id, &picked).is_err());
+        fs::write(&picked, b"abcdef").expect("matching file");
+        assert_eq!(
+            confirm_reselected_backup(documents.path(), &operation.id, &picked).expect("confirmed"),
+            6,
+        );
     }
 
     #[test]

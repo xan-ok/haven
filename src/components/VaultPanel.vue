@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { NButton, NCheckbox, NInput, NSelect, useMessage } from "naive-ui";
 import FileDetailsDialog from "./FileDetailsDialog.vue";
 import PdfPreview from "./PdfPreview.vue";
@@ -47,6 +47,7 @@ import {
   chooseFiles,
   chooseMediaFiles,
   chooseSavePath,
+  confirmMobileBackupArchive,
   createFolder,
   deleteFile,
   deleteFolder,
@@ -75,6 +76,7 @@ import {
   renameFolder,
   restoreVault,
   restoreVaultArchive,
+  saveMobileBackupArchive,
   setFavorite,
   verifyBackupPassword,
   verifyFiles,
@@ -154,6 +156,7 @@ const summary = ref(null);
 const cancelRequested = ref(false);
 const verifying = ref(false);
 const verifyReport = ref(null);
+const verifyResultView = ref(null);
 const highlighted = ref(new Set());
 const detailsState = ref(null);
 const exportingId = ref(null);
@@ -200,6 +203,9 @@ const folderDialog = ref({ ...IDLE_FOLDER_DIALOG });
 const moveState = ref({ ...IDLE_MOVE_STATE });
 const backupState = ref({ status: "idle", processed: 0, total: 0, bytes: 0 });
 const backupResult = ref(null);
+const backupVerificationPrompt = ref(false);
+const backupVerificationView = ref(null);
+let resolveBackupVerification = null;
 const restoreState = ref({ status: "idle", processed: 0, total: 0, bytes: 0 });
 const restoreResult = ref(null);
 const openingRestored = ref(false);
@@ -1332,6 +1338,12 @@ async function handleVerify() {
     const report = await verifyFiles();
     if (!alive) return;
     verifyReport.value = report;
+    if (iosSettings.value) {
+      // Keep the result in Settings and bring it into view below the safe area.
+      await nextTick();
+      if (!alive) return;
+      verifyResultView.value?.scrollIntoView({ block: "nearest" });
+    }
     if (report.failed.length === 0 && !report.cancelled) {
       message.success(`已校验 ${report.checked} 个文件，全部完整。`);
     } else if (report.cancelled) {
@@ -1355,6 +1367,18 @@ function handleBackupProgress(progress) {
     total: progress?.total ?? 0,
     bytes: progress?.bytes ?? 0,
   };
+}
+
+function answerBackupVerification(confirmed) {
+  backupVerificationPrompt.value = false;
+  resolveBackupVerification?.(confirmed);
+  resolveBackupVerification = null;
+}
+
+function promptBackupVerification() {
+  backupVerificationPrompt.value = true;
+  void nextTick(() => backupVerificationView.value?.scrollIntoView({ block: "nearest" }));
+  return new Promise((resolve) => { resolveBackupVerification = resolve; });
 }
 
 /** FR-44：选择目录后复制加密数据；取消选择不执行任何操作。 */
@@ -1389,23 +1413,43 @@ async function handleBackupVault() {
     try {
       archive = await backupVaultArchive();
       if (!alive) return;
-      backupState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
       if (!archive) return;
-      const saved = await chooseSavePath(archive.dialogPath, "保存加密备份");
+      let saved;
+      if (props.iosTab) {
+        try {
+          saved = await saveMobileBackupArchive(archive.operationId);
+        } catch (error) {
+          if (!alive) return;
+          if (normalizeError(error).code !== "BACKUP_SAVE_RESELECT_REQUIRED") throw error;
+          const verify = await promptBackupVerification();
+          if (!alive) return;
+          saved = verify ? await confirmMobileBackupArchive(archive.operationId) : null;
+          if (!alive) return;
+          if (saved === null) {
+            message.warning("备份可能已保存，但尚未验证其内容。");
+            return;
+          }
+        }
+      } else {
+        saved = await chooseSavePath(archive.dialogPath, "保存加密备份");
+      }
       if (!alive) return;
-      if (!saved) {
+      if (saved === null) {
         message.info("已取消备份保存。");
+        return;
+      }
+      if (props.iosTab && (!Number.isSafeInteger(saved) || saved <= 0)) {
+        message.error("未能确认备份文件完整保存，请重试。");
         return;
       }
       backupResult.value = {
         destination: archive.name,
         fileCount: archive.fileCount,
-        totalBytes: archive.size,
+        totalBytes: props.iosTab ? saved : archive.size,
       };
       message.success(`保险库已备份为加密归档：${archive.fileCount} 个文件。`);
     } catch (err) {
       if (!alive) return;
-      backupState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
       const normalized = normalizeError(err);
       if (normalized.code === "NOT_UNLOCKED") {
         closeDetails();
@@ -1418,6 +1462,7 @@ async function handleBackupVault() {
       if (archive?.operationId) {
         await discardMobileExport(archive.operationId).catch(() => {});
       }
+      if (alive) backupState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
     }
     return;
   }
@@ -1747,6 +1792,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   alive = false;
+  answerBackupVerification(false);
   iosBrowsePreferences.clear();
   deletion.dispose();
   batchDeletion.dispose();
@@ -1879,6 +1925,21 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div
+      v-if="backupVerificationPrompt"
+      ref="backupVerificationView"
+      class="haven-import-result"
+    >
+      <p class="haven-import-result__head">验证已保存的备份</p>
+      <p class="haven-import-progress__meta">
+        系统未允许直接读取保存位置。请选回刚保存的归档，校验通过后才会显示备份成功。
+      </p>
+      <div class="haven-actions__row">
+        <n-button type="primary" @click="answerBackupVerification(true)">选择归档</n-button>
+        <n-button quaternary @click="answerBackupVerification(false)">取消验证</n-button>
+      </div>
+    </div>
+
     <div v-if="backupResult" class="haven-import-result">
       <p class="haven-import-result__head">
         备份完成：{{ backupResult.fileCount }} 个加密文件，共
@@ -1974,7 +2035,12 @@ onBeforeUnmount(() => {
       </ul>
     </div>
 
-    <div v-if="verifyReport" class="haven-import-result">
+    <div
+      v-if="verifyReport && (!iosTab || iosSettings)"
+      ref="verifyResultView"
+      class="haven-import-result"
+      :role="iosTab ? 'status' : undefined"
+    >
       <p class="haven-import-result__head">
         完整性校验：{{ verifyReport.checked }} 个文件，{{ verifyReport.ok.length }} 个完整<span
           v-if="verifyReport.failed.length"
