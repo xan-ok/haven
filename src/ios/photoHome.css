@@ -4,9 +4,11 @@
   --photo-muted: var(--aperture-muted, var(--ios-muted));
   --photo-accent: var(--aperture-accent, var(--ios-accent));
   --photo-on-accent: var(--aperture-on-accent, var(--haven-accent-contrast));
+  --photo-background: var(--aperture-background, var(--ios-background));
   --photo-line: var(--aperture-line, var(--ios-line));
   width: 100%;
   color: var(--photo-text);
+  scroll-margin-top: env(safe-area-inset-top, 0px);
 }
 
 .photo-home button {
@@ -83,6 +85,14 @@
 }
 
 .photo-home__query { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 6px; }
+.photo-home__query-bar {
+  align-items: center;
+  border-block: 1px solid var(--photo-line);
+  flex-wrap: nowrap;
+}
+.photo-home__query-bar p { flex: 1; margin: 0; }
+.photo-home__query-bar span + span::before { content: " · "; }
+.photo-home .photo-home__query-bar button { color: var(--photo-accent); }
 
 .photo-home .photo-home__tool--primary {
   padding-inline: 9px;
@@ -117,16 +127,27 @@
 
 .photo-home__year {
   margin: 0;
-  font-size: 1.9375rem;
+  font-size: 1.6875rem;
   font-weight: 650;
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
   letter-spacing: -.055em;
 }
 
-.photo-home__month { min-height: 30px; margin: 6px 0 4px; }
+.photo-home__month {
+  position: sticky;
+  top: env(safe-area-inset-top, 0px);
+  z-index: 2;
+  min-height: 32px;
+  margin: 4px 0;
+  padding-block: 3px;
+  border-bottom: 1px solid var(--photo-line);
+  background: var(--photo-background);
+}
 .photo-home__month h3 { margin: 0; font-size: 1rem; }
-.photo-home__month span { margin-left: auto; font-size: .75rem; color: var(--photo-muted); }
+.photo-home__month small { font-size: .75rem; color: var(--photo-muted); font-variant-numeric: tabular-nums; }
+.photo-home__month span { margin-left: auto; font-size: .75rem; color: var(--photo-muted); font-variant-numeric: tabular-nums; }
+.photo-home__month:focus-visible { outline: 2px solid var(--photo-accent); outline-offset: -2px; }
 
 .photo-home__grid {
   display: grid;
@@ -269,12 +290,12 @@
   overscroll-behavior: contain;
   border: 1px solid var(--photo-line);
   border-bottom: 0;
-  border-radius: 20px 20px 0 0;
+  border-radius: var(--aperture-sheet-radius, 18px) var(--aperture-sheet-radius, 18px) 0 0;
   background: var(--photo-surface);
   color: var(--photo-text);
 }
 
-.photo-home__sheet::backdrop { background: #08090cb0; }
+.photo-home__sheet::backdrop { background: var(--aperture-backdrop, rgb(5 12 19 / .64)); }
 
 .photo-home__sheet-inner {
   padding: 12px max(16px, env(safe-area-inset-right))

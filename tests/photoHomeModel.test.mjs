@@ -19,6 +19,8 @@ test("local year/month groups remain unique when advancing across a month bounda
     ["7 月", 61], ["6 月", 1],
   ]);
   assert.equal(second.matched[61].id, "june");
+  const june = first.monthIndex.find(({ key }) => key === "2026-6");
+  assert.deepEqual(june, { key: "2026-6", label: "2026 年 6 月", firstId: "june", index: 61 });
 });
 
 test("date, type, favorite and folder filters apply to the full list before pagination", () => {

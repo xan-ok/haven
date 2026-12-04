@@ -20,6 +20,8 @@ export function createThumbnailController({
   let active = 0;
   let generation = 0;
   let disposed = false;
+  let paused = false;
+  const idleWaiters = new Set();
   const limit = Math.max(1, Number(concurrency) || 1);
 
   function publish() {
@@ -58,6 +60,10 @@ export function createThumbnailController({
     } finally {
       active -= 1;
       pump();
+      if (active === 0) {
+        for (const resolve of idleWaiters) resolve();
+        idleWaiters.clear();
+      }
     }
   }
 
@@ -67,7 +73,7 @@ export function createThumbnailController({
   }
 
   function pump() {
-    while (!disposed && active < limit && queue.length > 0) {
+    while (!disposed && !paused && active < limit && queue.length > 0) {
       const job = queue.shift();
       if (!isCurrent(job)) continue;
       active += 1;
@@ -116,6 +122,12 @@ export function createThumbnailController({
     release,
     releaseAll,
     dispose,
+    pause() { paused = true; },
+    resume() { paused = false; pump(); },
+    whenIdle() {
+      if (!active) return Promise.resolve();
+      return new Promise((resolve) => idleWaiters.add(resolve));
+    },
     getState: () => ({ ...state }),
   };
 }

@@ -6,6 +6,7 @@ import PdfPreview from "./PdfPreview.vue";
 import VideoPreview from "./VideoPreview.vue";
 import PhotoHome from "../ios/PhotoHome.vue";
 import FileHome from "../ios/FileHome.vue";
+import ApertureViewer from "../ios/ApertureViewer.vue";
 import { fileTypeCategory, fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
 import { IOS_TABS } from "../lib/iosWorkspace.js";
 import { createFileDetails } from "../lib/fileDetails.js";
@@ -147,7 +148,10 @@ const browseState = ref({
 });
 const importing = ref(false);
 const iosImportDialog = ref(null);
+const iosImportReceiptDialog = ref(null);
 const iosImportChoosing = ref(false);
+const iosPhotoHome = ref(null);
+const iosFileHome = ref(null);
 const mobile = ref(Boolean(props.iosTab));
 const dropState = ref({ active: false, count: 0 });
 const viewMode = ref("list");
@@ -214,14 +218,18 @@ const restoreResult = ref(null);
 const openingRestored = ref(false);
 const restoreDialog = ref({ ...IDLE_RESTORE_DIALOG });
 
+const iosViewer = ref(null);
+let pendingViewerFocus = null;
 const iosSettings = computed(() => props.iosTab === "settings");
 const iosPhotos = computed(() => props.iosTab === "photos");
 const iosFiles = computed(() => props.iosTab === "files");
+const pauseIosThumbnails = computed(() => iosImportChoosing.value || importing.value || moveState.value.open);
 const iosAperture = computed(() => iosPhotos.value || iosFiles.value);
 const iosImportDisabled = computed(() => backupInFlight.value || iosImportChoosing.value);
 const iosTitle = computed(() => IOS_TABS.find(({ id }) => id === props.iosTab)?.label);
 const iosImmersive = computed(
   () =>
+    Boolean(iosViewer.value) ||
     previewState.value.status !== "idle" ||
     pdfState.value.status !== "idle" ||
     videoState.value.status !== "idle" ||
@@ -230,7 +238,6 @@ const iosImmersive = computed(
     moveState.value.open ||
     batchState.value.open ||
     Boolean(detailsState.value || deleteState.value.target || renameState.value.target) ||
-    importing.value ||
     verifying.value ||
     exportingId.value !== null ||
     batchExportState.value.status === "running" ||
@@ -240,6 +247,11 @@ const iosImmersive = computed(
 );
 watch(iosImmersive, (immersive) => {
   if (props.iosTab) emit("immersive", immersive);
+  if (!immersive && pendingViewerFocus) {
+    const context = pendingViewerFocus;
+    pendingViewerFocus = null;
+    restoreViewerFocus(context);
+  }
 });
 
 let alive = true;
@@ -254,6 +266,42 @@ let selectStemPending = false;
 const highlightTimers = new Map();
 
 const files = computed(() => listState.value.items);
+const importedItems = computed(() => {
+  const byId = new Map(files.value.map((file) => [file.id, file]));
+  return (summary.value?.succeeded ?? []).map((entry) => ({
+    entry,
+    file: byId.get(entry.id),
+  }));
+});
+const importedFiles = computed(() => importedItems.value.map(({ file }) => file).filter(Boolean));
+
+const viewerFiles = computed(() => {
+  if (!iosViewer.value) return [];
+  const byId = new Map(files.value.map((file) => [file.id, file]));
+  return iosViewer.value.ids.map((id) => byId.get(id)).filter((file) => mediaKind(file));
+});
+const viewerIndex = computed(() => viewerFiles.value.findIndex(({ id }) => id === iosViewer.value?.id));
+const viewerItem = computed(() => viewerFiles.value[viewerIndex.value]);
+const viewerKind = computed(() => mediaKind(viewerItem.value));
+const viewerState = computed(() => ({
+  image: previewState.value,
+  video: videoState.value,
+  pdf: pdfState.value,
+})[viewerKind.value]);
+const viewerSourceRect = computed(() => {
+  const context = iosViewer.value;
+  if (!context || context.fromReceipt || context.id !== context.origin || !context.anchor?.isConnected) return null;
+  const rect = context.anchor.getBoundingClientRect();
+  const viewport = context.anchor.closest(".haven-screen__content")?.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0 ||
+      rect.bottom <= (viewport?.top ?? 0) ||
+      rect.top >= (viewport?.bottom ?? window.innerHeight)) return null;
+  return rect;
+});
+
+watch(viewerItem, (item) => {
+  if (iosViewer.value && !item) closeIosViewer();
+});
 const photoFiles = computed(() => files.value.filter(({ name }) => {
   const category = fileTypeCategory(name);
   return category === "image" || category === "video";
@@ -299,6 +347,7 @@ watch(() => props.iosTab, (tab, previousTab) => {
   if (!tab && !previousTab) return;
   selection.clear();
   closeIosImportDialog();
+  closeIosImportReceipt();
 });
 
 const dragDrop = createDragDropController({
@@ -688,6 +737,10 @@ async function confirmMove() {
   const folderId = state.target === ROOT_FOLDER_VALUE ? null : state.target;
   moveState.value = { ...state, busy: true };
   try {
+    if (props.iosTab) {
+      await waitForIosThumbnailReads();
+      if (!alive || !moveState.value.open) return;
+    }
     const updated = await moveFiles(state.ids, folderId);
     if (!alive) return;
     for (const item of Array.isArray(updated) ? updated : []) listStore.replace(item);
@@ -738,6 +791,91 @@ async function handleToggleFavorite(file) {
       favoriteBusy.value = remaining;
     }
   }
+}
+
+function mediaKind(file) {
+  if (!file) return null;
+  if (isPdfName(file.name)) return "pdf";
+  if (isVideoName(file.name)) return "video";
+  return previewTypeFor(file.name) ? "image" : null;
+}
+
+function iosRowButton(tab, id) {
+  const selector = tab === "photos" ? "data-photo-id" : "data-file-id";
+  return document.querySelector(`[${selector}="${CSS.escape(id)}"] button`);
+}
+
+function handleIosFileClick(file, context = {}) {
+  if (!mediaKind(file)) {
+    handleDetailsClick(file);
+    return;
+  }
+  const items = context.items ?? [file];
+  const ids = items.filter(mediaKind).map(({ id }) => id);
+  const tab = props.iosTab;
+  iosViewer.value = {
+    ids,
+    origin: file.id,
+    id: file.id,
+    tab,
+    anchor: context.fromReceipt ? document.activeElement : iosRowButton(tab, file.id),
+    fromReceipt: Boolean(context.fromReceipt),
+  };
+  handleFileClick(file);
+}
+
+function changeIosMedia(delta) {
+  const item = viewerFiles.value[viewerIndex.value + delta];
+  if (!item || !iosViewer.value) return;
+  iosViewer.value = { ...iosViewer.value, id: item.id };
+  handleFileClick(item);
+}
+
+function closeIosViewer({ restoreFocus = true } = {}) {
+  const context = iosViewer.value;
+  closeAllPreviews();
+  if (context && restoreFocus) restoreViewerFocus(context);
+}
+
+function restoreViewerFocus(context) {
+  nextTick(() => {
+    if (!alive || iosImmersive.value || props.iosTab !== context.tab) return;
+    const origin = iosRowButton(context.tab, context.origin);
+    let anchor = context.anchor?.isConnected ? context.anchor : origin;
+    if (!anchor) {
+      const sourceIndex = context.ids.indexOf(context.origin);
+      for (let offset = 1; offset < context.ids.length && !anchor; offset += 1) {
+        for (const id of [context.ids[sourceIndex + offset], context.ids[sourceIndex - offset]]) {
+          if (id) anchor = iosRowButton(context.tab, id);
+          if (anchor) break;
+        }
+      }
+      anchor?.scrollIntoView({ block: "nearest" });
+    }
+    if (!anchor) anchor = document.querySelector("#ios-task-dock .aperture-dock button");
+    anchor?.focus({ preventScroll: true });
+  });
+}
+
+function retryIosMedia() {
+  if (viewerItem.value) handleFileClick(viewerItem.value);
+}
+
+function handleIosViewerAction(action) {
+  const context = iosViewer.value;
+  const item = viewerItem.value;
+  if (!item || !context) return;
+  if (action === "favorite") {
+    handleToggleFavorite(item);
+    return;
+  }
+  closeIosViewer({ restoreFocus: false });
+  if (action === "details") handleDetailsClick(item);
+  else if (action === "move") requestMove(item);
+  else if (action === "export") handleExport(item);
+  else if (action === "delete") requestDelete(item);
+  if (iosImmersive.value) pendingViewerFocus = context;
+  else restoreViewerFocus(context);
 }
 
 function handleFileClick(file) {
@@ -921,7 +1059,12 @@ function handleToggleSelect(file, checked) {
 }
 
 function reconcileIosSelection(tab, ids) {
-  if (props.iosTab === tab) selection.reconcile(ids);
+  if (props.iosTab !== tab) return;
+  selection.reconcile(ids);
+  const viewer = iosViewer.value;
+  if (viewer && viewer.tab === tab && !viewer.fromReceipt && !ids.includes(viewer.id)) {
+    closeIosViewer();
+  }
 }
 
 function selectLoadedIosFiles(tab, items) {
@@ -1203,6 +1346,7 @@ function closeVideoPreview() {
 
 /** 锁定、卸载和不可恢复错误时同时释放两类预览的内存引用。 */
 function closeAllPreviews() {
+  iosViewer.value = null;
   preview.close();
   pdfPreview.close();
   videoPreview.close();
@@ -1211,7 +1355,7 @@ function closeAllPreviews() {
 function handleProgress(event) {
   if (!alive) return;
   progress.value = event;
-  if (event.phase === "success") {
+  if (!props.iosTab && event.phase === "success") {
     const entry = files.value.find((file) => file.name === event.name);
     if (entry) highlight(entry.id);
   }
@@ -1298,9 +1442,52 @@ function openIosImportDialog() {
   if (dialog?.isConnected && !dialog.open) dialog.showModal();
 }
 
+function openIosImportReceipt() {
+  const dialog = iosImportReceiptDialog.value;
+  if (summary.value && dialog?.isConnected && !dialog.open) dialog.showModal();
+}
+
+function closeIosImportReceipt() {
+  const dialog = iosImportReceiptDialog.value;
+  if (dialog?.open) dialog.close();
+}
+
+function handleIosImportVisibility() {
+  if (document.visibilityState !== "hidden") return;
+  closeIosImportDialog();
+  closeIosImportReceipt();
+}
+
+function moveImportedFiles() {
+  if (!importedFiles.value.length || moveState.value.busy || folderDialog.value.busy) return;
+  closeIosImportReceipt();
+  openMoveDialog(importedFiles.value);
+}
+
+function openImportedFile(file) {
+  closeIosImportReceipt();
+  handleIosFileClick(file, { items: importedFiles.value, fromReceipt: true });
+}
+
+function importedFilePosition(file) {
+  if (!file) return "当前列表中不可用";
+  if (!file.folderId) return "保险库根目录";
+  return folders.value.find(({ id }) => id === file.folderId)?.name ?? "文件夹";
+}
+
 function closeIosImportDialog() {
   const dialog = iosImportDialog.value;
   if (dialog?.open) dialog.close();
+}
+
+async function waitForIosThumbnailReads() {
+  // Thumbnail reads share a nonblocking vault lock with imports and moves.
+  // Pause the queues first and await only reads already sent to Rust.
+  await nextTick();
+  await Promise.all([
+    iosPhotoHome.value?.waitForThumbnailReads(),
+    iosFileHome.value?.waitForThumbnailReads(),
+  ]);
 }
 
 async function chooseIosImportSource(source) {
@@ -1312,6 +1499,7 @@ async function chooseIosImportSource(source) {
       ? await chooseMediaFiles("选择要导入的照片或视频")
       : await chooseFiles("选择要导入保险库的文件");
     if (!paths.length) return;
+    await waitForIosThumbnailReads();
     if (alive) await runImport(paths);
     else await discardMobileImportCopies(paths);
   } catch {
@@ -1717,6 +1905,7 @@ async function openRestoredVault() {
 }
 
 function resetTransientUi() {
+  pendingViewerFocus = null;
   // 未提交的删除/重命名/移动确认随会话结束关闭；执行中的操作由后端等待到安全退出点。
   deletion.cancel();
   cancelRename();
@@ -1726,6 +1915,8 @@ function resetTransientUi() {
   restoreDialog.value = { ...IDLE_RESTORE_DIALOG };
   moveState.value = { ...IDLE_MOVE_STATE };
   closeIosImportDialog();
+  closeIosImportReceipt();
+  summary.value = null;
   dragDrop.leave();
   thumbnails.releaseAll();
   videoDurations.value.clear();
@@ -1752,7 +1943,7 @@ function handleVaultUnavailable() {
 }
 
 function handleKeydown(event) {
-  if (event.key !== "Escape") return;
+  if (event.key !== "Escape" || iosViewer.value) return;
   // 删除确认框优先；执行中吞掉 Esc，绝不表现为“已取消”。
   // 批量删除确认框优先；执行中吞掉 Esc。
   if (batchState.value.open) {
@@ -1807,6 +1998,7 @@ function handleKeydown(event) {
 
 onMounted(async () => {
   window.addEventListener("keydown", handleKeydown);
+  if (props.iosTab) document.addEventListener("visibilitychange", handleIosImportVisibility);
   stopVaultUnavailableWatch = onVaultUnavailable(handleVaultUnavailable);
   // If locking unmounts this panel while Tauri registers a listener, discard
   // the late registration instead of keeping a previous session subscribed.
@@ -1834,6 +2026,8 @@ onBeforeUnmount(() => {
   videoDurations.value.clear();
   answerBackupVerification(false);
   closeIosImportDialog();
+  closeIosImportReceipt();
+  document.removeEventListener("visibilitychange", handleIosImportVisibility);
   deletion.dispose();
   batchDeletion.dispose();
   batchExport.dispose();
@@ -1897,7 +2091,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="importing" class="haven-import-progress" role="status" aria-live="polite">
+    <div v-if="importing && !iosAperture" class="haven-import-progress" role="status" aria-live="polite">
       <div>
         <p class="haven-import-progress__title">
           正在导入{{ progress?.name ? `：${progress.name}` : "…" }}
@@ -2051,7 +2245,7 @@ onBeforeUnmount(() => {
       </ul>
     </div>
 
-    <div v-if="summary" class="haven-import-result">
+    <div v-if="summary && !iosAperture" class="haven-import-result">
       <p class="haven-import-result__head">
         本次导入：成功 {{ summary.succeeded.length }} 个<span
           v-if="summary.failed.length"
@@ -2088,6 +2282,8 @@ onBeforeUnmount(() => {
 
     <PhotoHome
       v-if="iosTab"
+      ref="iosPhotoHome"
+      :pause-thumbnails="pauseIosThumbnails"
       v-show="iosPhotos"
       :files="photoFiles"
       :folders="folders"
@@ -2104,7 +2300,7 @@ onBeforeUnmount(() => {
       @import="openIosImportDialog"
       @lock="handleLock"
       @retry="refresh()"
-      @open="handleFileClick"
+      @open="handleIosFileClick"
       @select="handleToggleSelect"
       @select-loaded="selectLoadedIosFiles('photos', $event)"
       @clear-selection="selection.clear()"
@@ -2123,6 +2319,8 @@ onBeforeUnmount(() => {
 
     <FileHome
       v-if="iosTab"
+      ref="iosFileHome"
+      :pause-thumbnails="pauseIosThumbnails"
       v-show="iosFiles"
       :files="files"
       :folders="folders"
@@ -2138,7 +2336,7 @@ onBeforeUnmount(() => {
       @import="openIosImportDialog"
       @lock="handleLock"
       @retry="refresh()"
-      @open="handleFileClick"
+      @open="handleIosFileClick"
       @select="handleToggleSelect"
       @select-loaded="selectLoadedIosFiles('files', $event)"
       @clear-selection="selection.clear()"
@@ -2154,6 +2352,61 @@ onBeforeUnmount(() => {
       @rename-folder="openRenameFolder"
       @delete-folder="handleDeleteFolder"
     />
+
+    <Teleport v-if="iosAperture && (importing || summary)" defer to="#ios-task-dock">
+      <section class="aperture-import-feedback" aria-label="导入状态">
+        <div v-if="importing" role="status" aria-live="polite">
+          <strong>正在导入到保险库根目录</strong>
+          <p v-if="progress?.total">第 {{ progress.index }} / {{ progress.total }} 项</p>
+          <p v-else>正在准备文件…</p>
+        </div>
+        <div v-else role="status" aria-live="polite">
+          <strong>已导入 {{ summary.succeeded.length }} 项<span v-if="summary.failed.length">，{{ summary.failed.length }} 项失败</span><span v-if="summary.cancelled"> · 已取消余项</span></strong>
+          <p v-if="summary.succeeded.length">写入位置：保险库根目录</p>
+        </div>
+        <button v-if="importing" type="button" :disabled="cancelRequested" @click="handleCancel">
+          {{ cancelRequested ? "正在停止…" : "取消导入" }}
+        </button>
+        <template v-else>
+          <button type="button" @click="openIosImportReceipt">查看本次导入</button>
+          <button type="button" aria-label="收起本次导入回执" @click="summary = null">收起</button>
+        </template>
+      </section>
+    </Teleport>
+
+    <dialog
+      v-if="iosTab"
+      ref="iosImportReceiptDialog"
+      class="aperture-import-dialog"
+      aria-labelledby="aperture-import-receipt-title"
+      @click.self="closeIosImportReceipt"
+    >
+      <div v-if="summary" class="aperture-import-panel">
+        <header class="aperture-import-heading">
+          <h2 id="aperture-import-receipt-title">本次导入</h2>
+          <button type="button" autofocus @click="closeIosImportReceipt">完成</button>
+        </header>
+        <p>成功 {{ summary.succeeded.length }} 项 · 失败 {{ summary.failed.length }} 项<span v-if="summary.cancelled"> · 已取消余项</span></p>
+        <p v-if="summary.succeeded.length">写入位置：保险库根目录</p>
+        <ul v-if="importedItems.length" class="aperture-import-receipt-list" aria-label="已导入文件">
+          <li v-for="{ entry, file } in importedItems" :key="entry.id">
+            <button type="button" :disabled="!file" @click="openImportedFile(file)">
+              <strong>{{ file?.name ?? entry.name }}</strong>
+              <span>当前位置：{{ importedFilePosition(file) }}</span>
+            </button>
+          </li>
+        </ul>
+        <details v-if="summary.failed.length">
+          <summary>失败详情</summary>
+          <ul class="haven-failure-list">
+            <li v-for="(item, index) in summary.failed" :key="index">{{ item.name }}：{{ item.message }}</li>
+          </ul>
+        </details>
+        <button v-if="importedFiles.length" type="button" class="aperture-import-move" @click="moveImportedFiles">
+          移动成功项
+        </button>
+      </div>
+    </dialog>
 
     <dialog
       v-if="iosTab"
@@ -2748,7 +3001,23 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <Teleport to="body">
+    <ApertureViewer
+      v-if="iosViewer && viewerItem"
+      :item="viewerItem"
+      :kind="viewerKind"
+      :state="viewerState"
+      :index="viewerIndex"
+      :count="viewerFiles.length"
+      :source-rect="viewerSourceRect"
+      :busy-favorite="favoriteBusy.has(viewerItem.id)"
+      @close="closeIosViewer()"
+      @step="changeIosMedia"
+      @retry="retryIosMedia"
+      @action="handleIosViewerAction"
+      @duration="rememberVideoDuration"
+    />
+
+    <Teleport v-if="!iosTab" to="body">
       <div
         v-if="previewState.status !== 'idle'"
         class="haven-preview"
@@ -2788,7 +3057,7 @@ onBeforeUnmount(() => {
       </div>
     </Teleport>
 
-    <Teleport to="body">
+    <Teleport v-if="!iosTab" to="body">
       <div
         v-if="pdfState.status !== 'idle'"
         class="haven-preview"
@@ -2824,7 +3093,7 @@ onBeforeUnmount(() => {
       </div>
     </Teleport>
 
-    <Teleport to="body">
+    <Teleport v-if="!iosTab" to="body">
       <div
         v-if="videoState.status !== 'idle'"
         class="haven-preview"
@@ -3008,7 +3277,18 @@ onBeforeUnmount(() => {
             <template v-else>已选择的 {{ moveState.ids.length }} 个文件</template>
             将移动到所选位置；只更新索引中的归属关系，不会重新加密文件。
           </p>
+          <select
+            v-if="iosTab"
+            class="haven-move__select haven-move__select--ios"
+            :value="moveState.target"
+            :disabled="moveState.busy"
+            aria-label="目标文件夹"
+            @change="handleMoveTarget($event.target.value)"
+          >
+            <option v-for="{ label, value } in moveOptions" :key="value" :value="value">{{ label }}</option>
+          </select>
           <n-select
+            v-else
             class="haven-move__select"
             :value="moveState.target"
             :options="moveOptions"
@@ -3200,6 +3480,51 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+:global(.ios-shell #ios-task-dock:has(.aperture-import-feedback)) {
+  display: flex;
+  flex-direction: column;
+}
+
+.aperture-import-feedback {
+  order: -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  padding: 4px max(12px, env(safe-area-inset-right)) 4px max(12px, env(safe-area-inset-left));
+  color: var(--aperture-ink);
+  background: var(--aperture-surface);
+  border-top: 1px solid var(--aperture-line);
+  font-size: .875rem;
+}
+
+.aperture-import-feedback > div { flex: 1 1 8rem; }
+.aperture-import-feedback p { margin: 2px 0 0; color: var(--aperture-muted); }
+.aperture-import-feedback button,
+.aperture-import-receipt-list button {
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  color: var(--aperture-accent);
+  background: transparent;
+  font: inherit;
+}
+.aperture-import-receipt-list { margin: 0; padding: 0; list-style: none; }
+.aperture-import-receipt-list button {
+  display: grid;
+  width: 100%;
+  align-content: center;
+  gap: 2px;
+  padding: 6px 0;
+  border-top: 1px solid var(--aperture-line);
+  color: var(--aperture-ink);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.aperture-import-receipt-list button span { color: var(--aperture-muted); font-size: .875em; }
+.aperture-import-panel .aperture-import-move { width: 100%; color: var(--aperture-accent); }
+.aperture-import-panel summary { display: list-item; padding-block: 12px; min-height: 44px; }
+
 .aperture-import-dialog {
   position: fixed;
   inset-block: auto 0;
@@ -3211,13 +3536,13 @@ onBeforeUnmount(() => {
   margin: 0 auto;
   overflow-y: auto;
   border: 1px solid var(--aperture-line, var(--haven-line));
-  border-radius: 18px 18px 0 0;
+  border-radius: var(--aperture-sheet-radius, 18px) var(--aperture-sheet-radius, 18px) 0 0;
   background: var(--aperture-surface, var(--haven-surface-solid));
   color: var(--aperture-ink, var(--haven-ink));
 }
 
 .aperture-import-dialog::backdrop {
-  background: rgb(8 14 19 / 62%);
+  background: var(--aperture-backdrop, rgb(8 14 19 / 62%));
 }
 
 .aperture-import-panel {

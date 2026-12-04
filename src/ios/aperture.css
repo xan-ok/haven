@@ -9,6 +9,11 @@
   --aperture-accent: var(--ios-accent);
   --aperture-on-accent: var(--haven-accent-contrast);
   --aperture-danger: var(--haven-danger);
+  --aperture-line-strong: var(--ios-muted);
+  --aperture-warning: var(--haven-ink);
+  --aperture-backdrop: rgb(5 12 19 / .64);
+  --aperture-sheet-radius: 18px;
+  --aperture-control-radius: 9px;
   background: var(--aperture-background);
   color: var(--aperture-ink);
 }
@@ -22,6 +27,8 @@
   --aperture-accent: #98dbc5;
   --aperture-on-accent: #142b26;
   --aperture-danger: #ffaaa6;
+  --aperture-line-strong: #718694;
+  --aperture-warning: #f3cc90;
   color-scheme: dark;
 }
 
@@ -34,6 +41,8 @@
   --aperture-accent: #236b57;
   --aperture-on-accent: #fff;
   --aperture-danger: #9c3533;
+  --aperture-line-strong: #788c91;
+  --aperture-warning: #74531f;
   color-scheme: light;
 }
 
@@ -67,7 +76,7 @@
   min-height: 44px;
   padding: 4px 3px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--aperture-control-radius);
   background: transparent;
   color: var(--aperture-muted);
   font: 600 .875rem/1.2 -apple-system, BlinkMacSystemFont, sans-serif;
@@ -130,17 +139,15 @@
   position: absolute;
   width: 12px;
   height: 12px;
-  border: 2px solid currentColor;
+  background: currentColor;
+  clip-path: polygon(0 0, 100% 0, 82% 18%, 18% 18%, 18% 82%, 0 100%);
 }
 
 .ios-shell .aperture-corners::before {
   inset: 0 auto auto 0;
-  border-width: 2px 0 0 2px;
-  border-radius: 4px 0 0;
 }
 
 .ios-shell .aperture-corners::after {
   inset: auto 0 0 auto;
-  border-width: 0 2px 2px 0;
-  border-radius: 0 0 4px;
+  transform: rotate(180deg);
 }

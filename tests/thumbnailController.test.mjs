@@ -177,3 +177,27 @@ test("dispose 后不再发起加载或通知", async () => {
   assert.equal(calls.length, 0);
   assert.equal(states.length, before);
 });
+
+test("暂停后等已派发的读取结束，排队项直到恢复才请求", async () => {
+  const load = deferred();
+  const { controller, calls } = setup({ loads: { first: load.promise }, concurrency: 1 });
+  controller.request({ id: "first", name: "first.png" });
+  controller.request({ id: "second", name: "second.png" });
+  controller.pause();
+
+  let drained = false;
+  const idle = controller.whenIdle().then(() => { drained = true; });
+  await tick();
+  assert.equal(drained, false);
+  assert.deepEqual(calls, ["first"]);
+
+  load.resolve(new Uint8Array([1]));
+  await idle;
+  assert.deepEqual(calls, ["first"]);
+  assert.equal(controller.getState().first.status, "ready");
+
+  controller.resume();
+  await controller.whenIdle();
+  assert.deepEqual(calls, ["first", "second"]);
+  assert.equal(controller.getState().second.status, "ready");
+});

@@ -43,13 +43,13 @@ export function derivePhotoHome(files, filters = {}, loadedCount = PHOTO_PAGE_SI
 
   const monthIndex = new Map();
   const scoped = [];
-  for (const entry of matching) {
+  for (const [index, entry] of matching.entries()) {
     const { date } = entry;
     const year = date?.getFullYear();
     const month = date && date.getMonth() + 1;
     const key = date ? `${year}-${month}` : "unknown";
     if (!monthIndex.has(key)) {
-      monthIndex.set(key, { key, label: date ? `${year} 年 ${month} 月` : "日期未知" });
+      monthIndex.set(key, { key, label: date ? `${year} 年 ${month} 月` : "日期未知", firstId: entry.file.id, index });
     }
     if (!filters.monthKey || key === filters.monthKey) scoped.push(entry);
   }

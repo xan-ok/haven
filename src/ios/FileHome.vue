@@ -10,6 +10,7 @@ import "./fileHome.css";
 
 const props = defineProps({
   active: Boolean,
+  pauseThumbnails: Boolean,
   files: { type: Array, required: true },
   folders: { type: Array, required: true },
   loading: Boolean,
@@ -103,6 +104,7 @@ let observer;
 let restoreId = 0;
 let focusOpener;
 const positions = new Map();
+const folderQueries = new Map();
 const rows = new Map();
 const nearby = new Set();
 const requested = new Map();
@@ -131,6 +133,12 @@ const thumbnailController = createThumbnailController({
     queueMicrotask(syncThumbnails);
   },
 });
+
+watch(() => props.pauseThumbnails, (paused) => {
+  if (paused) thumbnailController.pause();
+  else thumbnailController.resume();
+}, { immediate: true, flush: "sync" });
+defineExpose({ waitForThumbnailReads: thumbnailController.whenIdle });
 
 function syncThumbnails() {
   if (!props.active || document.hidden) return;
@@ -252,9 +260,12 @@ async function selectFolder(id) {
   rememberPosition();
   exitSelection();
   closeSheet({ restoreFocus: false });
+  folderQueries.set(previousId, { query: scopedQuery.value, whole: wholeVault.value });
+  if (folderQueries.size > 32) folderQueries.delete(folderQueries.keys().next().value);
+  const savedQuery = folderQueries.get(id);
   folderId.value = id;
-  scopedQuery.value = { ...scopedQuery.value, keyword: "" };
-  wholeVault.value = false;
+  scopedQuery.value = savedQuery?.query ?? { ...scopedQuery.value, keyword: "" };
+  wholeVault.value = Boolean(savedQuery?.whole);
   const saved = positions.get(positionKey());
   loadedCount.value = saved?.loaded ?? PHOTO_PAGE_SIZE;
   await restorePosition(saved);
@@ -365,7 +376,10 @@ const longPress = createPhotoLongPress({
 });
 
 function startPress(event, id) {
-  if (!event.isPrimary || event.button !== 0) return;
+  if (!event.isPrimary || event.button !== 0) {
+    longPress.stop();
+    return;
+  }
   if (selecting.value || props.selectionBusy) {
     longPress.consumeClick(id);
     return;
@@ -375,7 +389,7 @@ function startPress(event, id) {
 
 function clickFile(file, event) {
   if (longPress.consumeClick(file.id) && event.detail !== 0) return;
-  if (!selecting.value) emit("open", file);
+  if (!selecting.value) emit("open", file, { items: visible.value });
   else if (!props.selectionBusy) emit("select", file, !props.selectedIds.has(file.id));
 }
 
@@ -428,6 +442,7 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener("scroll", syncVisualViewport);
   document.removeEventListener("visibilitychange", handleVisibility);
   positions.clear();
+  folderQueries.clear();
 });
 </script>
 
@@ -441,8 +456,13 @@ onBeforeUnmount(() => {
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></svg>保险库
       </button>
       <strong v-else>保险库</strong>
-      <span v-if="folder" aria-current="location">{{ folder.name }}</span>
-      <span v-else class="file-home__sort">{{ sortLabel }}</span>
+      <span v-if="folder" class="file-home__location" aria-current="location">
+        <span class="aperture-corners" aria-hidden="true" />
+        {{ folder.name }}
+      </span>
+      <button type="button" class="file-home__sort" aria-haspopup="dialog" :aria-label="`排序，${sortLabel}`" @click="openSheet('filter')">
+        {{ sortLabel }}
+      </button>
     </nav>
 
     <div class="file-home__content" :aria-busy="loading">
@@ -470,13 +490,15 @@ onBeforeUnmount(() => {
         </button>
       </section>
 
-      <div v-if="folder && !selecting" class="file-home__current">
-        <span class="aperture-corners" aria-hidden="true" />
-        <span class="file-home__icon file-home__icon--folder" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-        </span>
-        <span class="file-home__row-text"><strong>{{ folder.name }}</strong><small>{{ folderCounts[folder.id] ?? 0 }} 项</small></span>
-        <span class="file-home__current-label">当前位置</span>
+      <div v-if="filtering" class="file-home__query">
+        <p aria-live="polite">
+          <span v-if="scopedQuery.keyword">
+            {{ wholeVault || !folder ? "整个保险库" : "当前文件夹" }} · 搜索「{{ scopedQuery.keyword }}」
+          </span>
+          <span v-if="scopedQuery.favoriteOnly">已收藏</span>
+          <span v-if="scopedQuery.type !== 'all'">{{ TYPES.find(([value]) => value === scopedQuery.type)?.[1] }}</span>
+        </p>
+        <button type="button" aria-label="清除文件筛选条件" @click="clearFilters">清除</button>
       </div>
 
       <section v-if="visible.length" aria-label="文件列表">

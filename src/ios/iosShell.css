@@ -155,7 +155,17 @@
 }
 
 .ios-native button:not(.n-base-clear, .n-base-selection-tag__close, .n-tag__close) {
-  min-height: var(--ios-hit);
+  min-height: var(--ios-hit, 44px);
+}
+
+.ios-native .haven-move__select--ios {
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 1px solid var(--haven-line);
+  border-radius: 9px;
+  background: var(--haven-surface-solid);
+  color: var(--haven-ink);
+  font: inherit;
 }
 
 .ios-native button:focus-visible {

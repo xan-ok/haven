@@ -10,6 +10,7 @@ import "./photoHome.css";
 
 const props = defineProps({
   active: Boolean,
+  pauseThumbnails: Boolean,
   files: { type: Array, required: true },
   folders: { type: Array, required: true },
   loading: Boolean,
@@ -53,7 +54,9 @@ const itemId = ref(null);
 const thumbnailState = ref({});
 const keyboardOffset = ref(0);
 
+const hasMedia = computed(() => props.files.some(({ name }) => ["image", "video"].includes(fileTypeCategory(name))));
 const timeline = computed(() => derivePhotoHome(props.files, filters.value, loadedCount.value, now.value));
+const draftMonths = computed(() => derivePhotoHome(props.files, draft.value, 0, now.value).monthIndex);
 const folder = computed(() => props.folders.find(({ id }) => id === filters.value.folderId));
 const selectedItem = computed(() => props.files.find(({ id }) => id === itemId.value));
 const selectedCount = computed(() => props.selectedIds.size);
@@ -69,6 +72,7 @@ const filterSummary = computed(() => [
   filters.value.favoriteOnly && "收藏",
   folder.value?.name,
 ].filter(Boolean).join(" · "));
+const hasFilters = computed(() => Boolean(filters.value.keyword || filterSummary.value || filters.value.monthKey));
 const monthLabel = computed(() =>
   timeline.value.monthIndex.find(({ key }) => key === filters.value.monthKey)?.label
 );
@@ -98,6 +102,12 @@ const thumbnails = createThumbnailController({
   revokeObjectUrl: url => URL.revokeObjectURL(url),
   notify: next => { thumbnailState.value = next; },
 });
+
+watch(() => props.pauseThumbnails, (paused) => {
+  if (paused) thumbnails.pause();
+  else thumbnails.resume();
+}, { immediate: true, flush: "sync" });
+defineExpose({ waitForThumbnailReads: thumbnails.whenIdle });
 
 function syncThumbnails() {
   if (!props.active || document.hidden) return;
@@ -251,7 +261,7 @@ function movePress(event) {
 
 function clickPhoto(file, event) {
   if (longPress.consumeClick(file.id) && event.detail !== 0) return;
-  if (!selecting.value) emit("open", file);
+  if (!selecting.value) emit("open", file, { items: timeline.value.items });
   else if (!props.selectionBusy) emit("select", file, !props.selectedIds.has(file.id));
 }
 
@@ -292,7 +302,8 @@ function closeSheet() {
 
 function applyFilters() {
   closeSheet();
-  changeFilters({ ...draft.value, monthKey: null });
+  const monthKey = draftMonths.value.some(({ key }) => key === draft.value.monthKey) ? draft.value.monthKey : null;
+  changeFilters({ ...draft.value, monthKey });
 }
 
 function applySearch(keyword) {
@@ -300,9 +311,31 @@ function applySearch(keyword) {
   changeFilters({ keyword: normalizeKeyword(keyword), monthKey: null });
 }
 
-function selectMonth(monthKey) {
+async function jumpToMonth(date) {
   closeSheet();
-  changeFilters({ monthKey });
+  if (!viewport) return;
+  const ticket = ++restoreTicket;
+  if (filters.value.monthKey) {
+    rememberPosition();
+    filters.value = { ...filters.value, monthKey: null };
+  }
+  if (date.index >= loadedCount.value) {
+    loadedCount.value = Math.ceil((date.index + 1) / PHOTO_PAGE_SIZE) * PHOTO_PAGE_SIZE;
+  }
+  await nextTick();
+  if (!props.active || ticket !== restoreTicket) return;
+  const header = elements.get(date.firstId)?.element.closest(".photo-home__month-group")
+    ?.querySelector(".photo-home__month");
+  if (!header) return;
+  // The heading may already be sticky. The section always marks its natural start.
+  const section = header.parentElement.getBoundingClientRect();
+  const bounds = viewport.getBoundingClientRect();
+  const safeTop = Number.parseFloat(getComputedStyle(root.value).scrollMarginTop) || 0;
+  const top = viewport.scrollTop + section.top - bounds.top - safeTop;
+  const behavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    || Math.abs(viewport.scrollTop - top) > bounds.height * 2 ? "auto" : "smooth";
+  viewport.scrollTo({ top, behavior });
+  header.focus({ preventScroll: true });
 }
 
 function selectFolder(folderId) {
@@ -395,11 +428,14 @@ onBeforeUnmount(() => {
           {{ selecting ? `已选 ${selectedCount} 项` : "照片" }}
         </h1>
       </div>
-      <p v-if="filters.keyword || filterSummary || monthLabel" class="photo-home__query" aria-live="polite">
-        <span v-if="filters.keyword">搜索「{{ filters.keyword }}」</span>
-        <span v-if="filterSummary">{{ filterSummary }}</span>
-        <span v-if="monthLabel">{{ monthLabel }}</span>
-      </p>
+      <div v-if="hasFilters" class="photo-home__query photo-home__query-bar">
+        <p aria-live="polite">
+          <span v-if="filters.keyword">搜索「{{ filters.keyword }}」</span>
+          <span v-if="filterSummary">{{ filterSummary }}</span>
+          <span v-if="monthLabel">{{ monthLabel }}</span>
+        </p>
+        <button type="button" aria-label="清除照片筛选条件" @click="changeFilters(DEFAULT_FILTER)">清除</button>
+      </div>
     </header>
 
     <div class="photo-home__content" :aria-busy="loading">
@@ -417,9 +453,9 @@ onBeforeUnmount(() => {
       </template>
       <div v-else-if="!timeline.items.length && !error" class="photo-home__state">
         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m3 16 5-5 4 4 3-3 6 6"/><circle cx="15.5" cy="8.5" r="1"/></svg>
-        <strong>{{ files.length ? "没有匹配的照片与视频" : "还没有照片与视频" }}</strong>
-        <button v-if="files.length" type="button" class="photo-home__tool--primary" @click="changeFilters(DEFAULT_FILTER)">清除条件</button>
-        <p v-else>从下方导入照片与视频</p>
+        <strong>{{ hasMedia ? "没有匹配的照片与视频" : "还没有照片与视频" }}</strong>
+        <button v-if="hasMedia && hasFilters" type="button" class="photo-home__tool--primary" @click="changeFilters(DEFAULT_FILTER)">清除条件</button>
+        <button v-else type="button" class="photo-home__tool--primary" :disabled="importDisabled || importing" @click="emit('import')">导入照片或视频</button>
       </div>
       <section v-for="(year, index) in timeline.years" :key="year.key" class="photo-home__year-group">
         <div class="photo-home__year-band">
@@ -431,8 +467,9 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <section v-for="month in year.months" :key="month.key" class="photo-home__month-group">
-          <div class="photo-home__month">
-            <h3 v-if="month.label">{{ month.label }}</h3>
+          <div class="photo-home__month" tabindex="-1">
+            <h3 v-if="month.label"><small>{{ year.label }} · </small>{{ month.label }}</h3>
+            <h3 v-else>日期未知</h3>
             <span>{{ month.items.length }} 项</span>
           </div>
           <div class="photo-home__grid">
@@ -502,7 +539,7 @@ onBeforeUnmount(() => {
           :disabled="importDisabled || importing" @click="emit('import')">
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>{{ importing ? "正在导入…" : "导入" }}
         </button>
-        <button type="button" aria-haspopup="dialog" :aria-pressed="Boolean(filterSummary)" @click="openSheet('filter')">
+        <button type="button" aria-haspopup="dialog" :aria-pressed="Boolean(filterSummary || monthLabel)" @click="openSheet('filter')">
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16M9 4v4m6 2v4m-5 2v4"/></svg>筛选
         </button>
       </template>
@@ -530,9 +567,8 @@ onBeforeUnmount(() => {
           </div>
         </form>
         <template v-else-if="sheet === 'dates'">
-          <button type="button" class="photo-home__sheet-row" :aria-pressed="!filters.monthKey" @click="selectMonth(null)">全部日期</button>
           <button v-for="date in timeline.monthIndex" :key="date.key" type="button" class="photo-home__sheet-row"
-            :aria-pressed="filters.monthKey === date.key" @click="selectMonth(date.key)">{{ date.label }}</button>
+            @click="jumpToMonth(date)">{{ date.label }}</button>
         </template>
         <template v-else-if="sheet === 'filter'">
           <fieldset>
@@ -559,6 +595,13 @@ onBeforeUnmount(() => {
             <select v-model="draft.folderId">
               <option :value="null">全部文件夹</option>
               <option v-for="item in folders" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </select>
+          </label>
+          <label class="photo-home__folder-filter">
+            月份
+            <select v-model="draft.monthKey">
+              <option :value="null">全部月份</option>
+              <option v-for="date in draftMonths" :key="date.key" :value="date.key">{{ date.label }}</option>
             </select>
           </label>
           <div class="photo-home__sheet-foot">
