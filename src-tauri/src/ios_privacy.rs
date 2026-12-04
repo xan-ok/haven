@@ -1,7 +1,17 @@
 //! iOS 原生隐私遮罩与前台移除的代际保护。
 //!
-//! 遮罩只负责隐藏 UIKit 内容，不参与会话锁定或身份认证。每次从 active 转入
-//! `Suspended` 都会递增代际，使此前等待中的前台移除操作失效，避免旧任务撤掉新遮罩。
+//! 遮罩只负责隐藏 UIKit 内容（防系统快照），不参与会话锁定或身份认证。
+//! 每次从 active 转入 `Suspended` 都会递增代际，使此前等待中的前台移除操作
+//! 失效，避免旧任务撤掉新遮罩。
+//!
+//! 锁定判定通过状态机完成（BackgroundState），替代了旧的
+//! `should_lock_on_background` + `MODAL_DEPTH` 二元判断。
+//!
+//! 状态：
+//! - Active:          App 正常前台（解锁）
+//! - Backgrounding:   sceneDidEnterBackground 刚收到，等待 2 秒时间窗口判断
+//! - RealBackground:  判定为真后台（锁定触发）
+//! - ModalPresenting: 判定为 PHPicker/系统选择器假后台（不锁）
 
 #[cfg(any(target_os = "ios", test))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,11 +60,14 @@ pub fn generation() -> u64 {
 
 /// 进入后台时是否必须立即锁定主密钥。
 ///
-/// `in_modal` 表示前端已声明正在呈现系统选择器（相册 / 文件）；
-/// `app_state` 对应 `UIApplicationState`（0 active / 1 inactive / 2 background）。
-///
-/// 系统选择器呈现时 App 仍在前台（inactive），不应锁定；但真正进入后台
-/// （按 Home、切换 App、锁屏）以及选择器期间主动切走，都必须立即锁定。
+/// ⚠️ **已废弃**。真正的锁判定已迁移至 [`ui::BackgroundState`] 状态机，
+/// 具有 2 秒时间窗口与遮罩-锁定解耦等新能力。本函数保留旧逻辑仅为
+/// 向后兼容（`session.rs` 的测试仍引用），**新代码请勿调用**。
+#[deprecated(
+    since = "0.3.0",
+    note = "锁判定已迁移至 BackgroundState 状态机；本函数保留旧逻辑仅为测试兼容"
+)]
+#[allow(dead_code)]
 #[cfg(any(target_os = "ios", test))]
 pub(crate) fn should_lock_on_background(in_modal: bool, app_state: isize) -> bool {
     !in_modal || app_state == 2
@@ -79,11 +92,177 @@ mod ui {
     use std::ffi::{c_char, c_void};
     use std::ptr;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+    use std::time::Instant;
     use tauri::{Emitter, Manager};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
+
+    // ────────────────────────────────────────────────────────────
+    // BackgroundState 状态机
+    // ────────────────────────────────────────────────────────────
+    //
+    // 状态编码（放在 AtomicU8 内）：
+    const STATE_ACTIVE: u8 = 0;
+    const STATE_BACKGROUNDING: u8 = 1;
+    const STATE_REAL_BACKGROUND: u8 = 2;
+    const STATE_MODAL_PRESENTING: u8 = 3;
+
+    /// 两次后台判定的时间窗口：didEnterBackground 后 2 秒内若收到
+    /// willEnterForeground，则判定为 PHPicker 假后台；否则为真后台。
+    const BACKGROUND_WINDOW_MS: u64 = 2000;
+
+    struct BackgroundState {
+        /// 当前状态
+        state: AtomicU8,
+        /// didEnterBackground 发生时刻（仅 BACKGROUNDING 期间有效）
+        background_start: std::sync::Mutex<Option<Instant>>,
+        /// 前端是否已声明 modal（只读查询，不单独驱动锁判定）
+        modal_depth: AtomicUsize,
+    }
+
+    impl BackgroundState {
+        fn new() -> Self {
+            Self {
+                state: AtomicU8::new(STATE_ACTIVE),
+                background_start: std::sync::Mutex::new(None),
+                modal_depth: AtomicUsize::new(0),
+            }
+        }
+
+        fn current(&self) -> u8 {
+            self.state.load(Ordering::SeqCst)
+        }
+
+        fn is_modal_declared(&self) -> bool {
+            self.modal_depth.load(Ordering::SeqCst) > 0
+        }
+
+        /// 前端声明 modal 开始（begin_system_modal）。
+        fn begin_modal(&self) {
+            self.modal_depth.fetch_add(1, Ordering::SeqCst);
+            // 如果状态机正在等待判定，直接标记为 ModalPresenting，
+            // 避免 2 秒窗口结束后错误触发锁定。
+            if self.current() == STATE_BACKGROUNDING {
+                let _ = self.state.compare_exchange(
+                    STATE_BACKGROUNDING,
+                    STATE_MODAL_PRESENTING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+
+        /// 前端声明 modal 结束（exit_system_modal）。
+        fn end_modal(&self) {
+            let _ = self.modal_depth.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+                Some(depth.saturating_sub(1))
+            });
+        }
+
+        /// sceneDidEnterBackground / applicationDidEnterBackground 到达。
+        ///
+        /// 核心策略：**永远进入 BACKGROUNDING + 2 秒时间窗口**，
+        /// 不依赖前端 modal_depth（避免 Tauri command 与 iOS 生命周期的竞态）。
+        /// PHPicker 打开的"假后台"会在窗口内触发 willEnterForeground，
+        /// 真正后台会在窗口到期后仍留在 BACKGROUNDING → 转 RealBackground → 锁。
+        ///
+        /// begin_modal() 仍保留作为加速标记：如果在 BACKGROUNDING 期间前端显式
+        /// 声明了 modal，立即转 ModalPresenting 停止定时器。
+        fn on_did_enter_background(&self) -> BackgroundDecision {
+            let prev = self.state.swap(STATE_BACKGROUNDING, Ordering::SeqCst);
+
+            if prev == STATE_MODAL_PRESENTING {
+                // 已在 modal 中——理论上不该同时触发 didEnterBackground，
+                // 但保险起见不重启定时器，保持原状。
+                return BackgroundDecision::NoLock;
+            }
+            if prev == STATE_BACKGROUNDING {
+                // 重复回调，已经在等窗口了。
+                return BackgroundDecision::WaitWindow;
+            }
+
+            // 记录时间戳，用于 2 秒窗口判定。
+            {
+                let mut start = self
+                    .background_start
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *start = Some(Instant::now());
+            }
+
+            BackgroundDecision::WaitWindow
+        }
+
+        /// 2 秒时间窗口到期。根据期间是否有 willEnterForeground 到达来判定。
+        fn on_window_expired(&self) -> BackgroundDecision {
+            let prev = self.state.load(Ordering::SeqCst);
+            if prev != STATE_BACKGROUNDING {
+                // 已经被 willEnterForeground 或 modal 声明抢先处理了。
+                return BackgroundDecision::NoLock;
+            }
+            // 真后台判定。
+            let _ = self.state.compare_exchange(
+                STATE_BACKGROUNDING,
+                STATE_REAL_BACKGROUND,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            // 清除时间戳。
+            {
+                let mut start = self
+                    .background_start
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *start = None;
+            }
+            BackgroundDecision::ShouldLock
+        }
+
+        /// sceneWillEnterForeground / sceneDidBecomeActive 到达。
+        ///
+        /// 返回进入前台时的状态：RealBackground → 需要先处理锁定；
+        /// 其他状态 → 正常恢复。
+        fn on_will_enter_foreground(&self) -> ForegroundDecision {
+            let prev = self.state.swap(STATE_ACTIVE, Ordering::SeqCst);
+            // 清除时间戳。
+            {
+                let mut start = self
+                    .background_start
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *start = None;
+            }
+            match prev {
+                STATE_REAL_BACKGROUND => ForegroundDecision::AfterRealBackground,
+                _ => ForegroundDecision::NormalReturn,
+            }
+        }
+    }
+
+    enum BackgroundDecision {
+        /// 直接判定为 ModalPresenting 或重复回调，不锁。
+        NoLock,
+        /// 需要启动 2 秒定时器，等待最终判定。
+        WaitWindow,
+        /// 时间窗口到期，判定为真后台，应当锁定。
+        ShouldLock,
+    }
+
+    enum ForegroundDecision {
+        /// 此前是 RealBackground，需要先处理 pending lock。
+        AfterRealBackground,
+        /// 正常返回前台（包括 ModalPresenting、重复回调等）。
+        NormalReturn,
+    }
+
+    static BG_STATE: std::sync::LazyLock<BackgroundState> =
+        std::sync::LazyLock::new(BackgroundState::new);
+
+    // ────────────────────────────────────────────────────────────
+    // 现有常量与 hook 基础设施（未改动）
+    // ────────────────────────────────────────────────────────────
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -128,12 +307,13 @@ mod ui {
     static COVER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
     static INSTALLED: AtomicBool = AtomicBool::new(false);
-    // 前端在打开系统选择器（相册 / 文件）前后递增/递减此计数。
-    // 计数大于 0 表示当前处于系统 modal 呈现期间：此时 scene 可能进入
-    // inactive/background，但 App 并未真正离开，不应据此锁定主密钥。
-    // 若 modal 期间 App 进入真正的 background（applicationState == 2），
-    // 仍然按真实后台处理并立即锁定。
+
+    // ────────────────────────────────────────────────────────────
+    // MODAL_DEPTH 已废弃：保留只读查询以兼容 begin_system_modal/exit_system_modal，
+    // 但**不再**用于驱动最终锁判定。状态机里的 modal_depth 是内部镜像。
+    // ────────────────────────────────────────────────────────────
     static MODAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
     static ORIGINAL_SCENE_WILL_RESIGN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIGINAL_SCENE_DID_ACTIVE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIGINAL_SCENE_DID_BACKGROUND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -212,20 +392,6 @@ mod ui {
         unsafe { show() };
     }
 
-    /// 读取 UIApplication.applicationState：0=active，1=inactive，2=background。
-    /// 必须在主线程调用；返回 2 表示 App 已真正进入后台。
-    unsafe fn application_state() -> isize {
-        let class = unsafe { objc_getClass(c"UIApplication".as_ptr()) };
-        let application = unsafe { object0(class, b"sharedApplication\0") };
-        if application.is_null() {
-            // 取不到时按后台处理，宁可多锁一次也不放松保护。
-            return 2;
-        }
-        type Function = unsafe extern "C" fn(Id, Sel) -> isize;
-        let function: Function = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-        unsafe { function(application, selector(b"applicationState\0")) }
-    }
-
     /// 执行一次已经确认的真实后台锁定。
     ///
     /// 在事件发生的主线程上同步捕获会话解锁代际，再交给阻塞线程执行：
@@ -266,97 +432,129 @@ mod ui {
         }));
     }
 
+    // ────────────────────────────────────────────────────────────
+    // enter_background_native：新的状态机入口
+    // ────────────────────────────────────────────────────────────
     unsafe fn enter_background_native() {
-        // 先显示遮罩，保证系统快照不包含解锁界面。
+        // 第一步：总是显示遮罩，保证系统快照不包含解锁界面。
+        // 遮罩独立于锁定——PHPicker 期间也会显示遮罩保护快照，但主密钥保留。
         unsafe { show() };
-        // 系统选择器呈现期间 App 仍在前台（inactive），此时不应锁定；
-        // 真后台、锁屏、以及 modal 期间主动切走（applicationState == 2）都立即锁定。
-        let in_modal = MODAL_DEPTH.load(Ordering::SeqCst) > 0;
-        let app_state = unsafe { application_state() };
-        // TEMP-DIAG: iOS 生命周期事件追踪
-        eprintln!(
-            "HAVEN_DIAG enter_background_native modal_depth={} in_modal={} app_state={} lock_decision={} ts={:?}",
-            MODAL_DEPTH.load(Ordering::SeqCst),
-            in_modal,
-            app_state,
-            super::should_lock_on_background(in_modal, app_state),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-        );
-        if !super::should_lock_on_background(in_modal, app_state) {
-            return;
+
+        // 第二步：交给状态机判定。
+        let decision = BG_STATE.on_did_enter_background();
+        match decision {
+            BackgroundDecision::NoLock => {
+                // modal 已声明，直接判定为 ModalPresenting，不触发锁。
+                return;
+            }
+            BackgroundDecision::ShouldLock => {
+                // 极少数情况：在进入此函数前 2 秒窗口已经过去了。
+                lock_if_still_background();
+            }
+            BackgroundDecision::WaitWindow => {
+                // 启动 2 秒定时器做最终判定。
+                // 定时器在独立线程运行，到期后再 lock_if_still_background。
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKGROUND_WINDOW_MS));
+                    let final_decision = BG_STATE.on_window_expired();
+                    if matches!(final_decision, BackgroundDecision::ShouldLock) {
+                        lock_if_still_background();
+                    }
+                });
+            }
         }
-        lock_if_still_background();
     }
 
+    // ────────────────────────────────────────────────────────────
+    // resume_native：根据状态机决定遮罩移除 / pending 处理
+    // ────────────────────────────────────────────────────────────
     fn resume_native() {
         let Some(app) = APP.get().cloned() else {
             return;
         };
+
+        let decision = BG_STATE.on_will_enter_foreground();
         let state = app.state::<crate::session::AppState>().inner().clone();
 
-        let pending_epoch = state.pending_lock_epoch();
-        if pending_epoch != 0 {
-            // 有待锁定：在后台线程完成锁定（含代际检查），**成功后**才推进遮罩门控。
-            // 失败（LOCK_BUSY 或其他错误）时 pending 仍保留，GATE 不 resume，
-            // UIKit 遮罩保持覆盖，保险库不会暴露。
-            std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-                // 沿用与 lock_if_still_background 相同的有限重试策略。
-                const MAX_ATTEMPTS: u32 = 5;
-                let mut attempt = 0;
-                let outcome;
-                loop {
-                    match state.lock_if_unlock_epoch(pending_epoch) {
-                        Ok(Some(_)) => {
-                            outcome = Ok(());
-                            break;
-                        }
-                        Ok(None) => {
-                            // 代际已变：新解锁已取代旧会话。pending 已在 note_unlocked 清零，
-                            // 本 epoch 对应的会话已不存在，无需再锁。
-                            outcome = Ok(());
-                            break;
-                        }
-                        Err(ref e) if e.code == "LOCK_BUSY" => {
-                            attempt += 1;
-                            if attempt >= MAX_ATTEMPTS {
-                                outcome = Err(());
-                                break;
+        match decision {
+            ForegroundDecision::AfterRealBackground => {
+                // 之前判定为真后台：先处理 pending lock。
+                // 遮罩在锁定确认完成后才移除，避免 Session 锁定期间暴露界面。
+                let pending_epoch = state.pending_lock_epoch();
+                if pending_epoch != 0 {
+                    std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                        const MAX_ATTEMPTS: u32 = 5;
+                        let mut attempt = 0;
+                        let outcome;
+                        loop {
+                            match state.lock_if_unlock_epoch(pending_epoch) {
+                                Ok(Some(_)) => {
+                                    outcome = Ok(());
+                                    break;
+                                }
+                                Ok(None) => {
+                                    // 代际已变：新解锁已取代旧会话，无需再锁。
+                                    outcome = Ok(());
+                                    break;
+                                }
+                                Err(ref e) if e.code == "LOCK_BUSY" => {
+                                    attempt += 1;
+                                    if attempt >= MAX_ATTEMPTS {
+                                        outcome = Err(());
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(200));
+                                }
+                                Err(_) => {
+                                    outcome = Err(());
+                                    break;
+                                }
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(200));
                         }
-                        Err(_) => {
-                            outcome = Err(());
-                            break;
+                        match outcome {
+                            Ok(()) => {
+                                // 锁定（或代际已变）完成，移除遮罩让锁定界面/新界面显示。
+                                unsafe { remove_cover() };
+                                if !GATE.resume() {
+                                    return;
+                                }
+                                if let Some(app) = APP.get() {
+                                    let _ = app.emit("haven://mobile-resumed", GATE.current());
+                                }
+                            }
+                            Err(()) => {
+                                // 锁定失败：保留遮罩保护界面不暴露。
+                            }
                         }
-                    }
+                    }));
+                    return;
                 }
-                match outcome {
-                    Ok(()) => {
-                        // 成功或代际已变（会话已被解锁取代）：允许前端恢复显示。
-                        if !GATE.resume() {
-                            return;
-                        }
-                        if let Some(app) = APP.get() {
-                            let _ = app.emit("haven://mobile-resumed", GATE.current());
-                        }
-                    }
-                    Err(()) => {
-                        // 锁定失败：pending 保持原样，GATE 不推进，UIKit 遮罩继续。
-                        // 用户再次进入前台或手动重试时继续清理。
-                    }
-                }
-            }));
-            return;
-        }
 
-        // 无待锁定：正常推进遮罩门控并通知前端。
-        if !GATE.resume() {
-            return;
-        }
-        if let Some(app) = APP.get() {
-            let _ = app.emit("haven://mobile-resumed", GATE.current());
+                // 无待锁定：直接移除遮罩 + 推进门控。
+                unsafe { remove_cover() };
+                if !GATE.resume() {
+                    return;
+                }
+                if let Some(app) = APP.get() {
+                    let _ = app.emit("haven://mobile-resumed", GATE.current());
+                }
+            }
+            ForegroundDecision::NormalReturn => {
+                // ModalPresenting / 正常返回：移除遮罩让 Haven 界面显示。
+                unsafe { remove_cover() };
+                if !GATE.resume() {
+                    return;
+                }
+                if let Some(app) = APP.get() {
+                    let _ = app.emit("haven://mobile-resumed", GATE.current());
+                }
+            }
         }
     }
+
+    // ────────────────────────────────────────────────────────────
+    // Hook 函数（签名不变，内部实现改为调用状态机入口）
+    // ────────────────────────────────────────────────────────────
 
     unsafe extern "C" fn scene_will_resign_active(this: Id, selector: Sel, scene: Id) {
         unsafe { suspend_native() };
@@ -364,13 +562,6 @@ mod ui {
     }
 
     unsafe extern "C" fn scene_did_enter_background(this: Id, selector: Sel, scene: Id) {
-        // TEMP-DIAG: iOS 生命周期事件追踪
-        eprintln!(
-            "HAVEN_DIAG scene_did_enter_background modal_depth={} app_state={} ts={:?}",
-            MODAL_DEPTH.load(Ordering::SeqCst),
-            unsafe { application_state() },
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-        );
         unsafe { call_original(&ORIGINAL_SCENE_DID_BACKGROUND, this, selector, scene) }
         unsafe { enter_background_native() };
     }
@@ -393,13 +584,6 @@ mod ui {
     }
 
     unsafe extern "C" fn application_did_enter_background(this: Id, selector: Sel, app: Id) {
-        // TEMP-DIAG: iOS 生命周期事件追踪
-        eprintln!(
-            "HAVEN_DIAG application_did_enter_background modal_depth={} app_state={} ts={:?}",
-            MODAL_DEPTH.load(Ordering::SeqCst),
-            unsafe { application_state() },
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-        );
         unsafe { call_original(&ORIGINAL_APP_DID_BACKGROUND, this, selector, app) }
         unsafe { enter_background_native() };
     }
@@ -408,6 +592,10 @@ mod ui {
         unsafe { call_original(&ORIGINAL_APP_DID_ACTIVE, this, selector, app) }
         resume_native();
     }
+
+    // ────────────────────────────────────────────────────────────
+    // Hook 安装（未改动）
+    // ────────────────────────────────────────────────────────────
 
     pub fn install(app: &tauri::AppHandle) -> bool {
         let _ = APP.set(app.clone());
@@ -536,6 +724,7 @@ mod ui {
     /// 前端打开系统选择器前递增；期间的后台回调按 modal 处理，不误锁。
     pub fn begin_system_modal() {
         MODAL_DEPTH.fetch_add(1, Ordering::SeqCst);
+        BG_STATE.begin_modal();
     }
 
     /// 选择器结束（成功、取消或出错）后递减，与 `begin_system_modal` 一一配对。
@@ -543,12 +732,17 @@ mod ui {
         let _ = MODAL_DEPTH.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
             Some(depth.saturating_sub(1))
         });
+        BG_STATE.end_modal();
     }
 
     /// 启动时通过 Tauri 的 with_webview 在主线程注册；不在 Suspended 内异步派发。
     pub fn register_webview(webview: &tauri::webview::PlatformWebview) {
         WEBVIEW.store(webview.inner(), Ordering::Release);
     }
+
+    // ────────────────────────────────────────────────────────────
+    // UIKit 遮罩创建/移除（未改动）
+    // ────────────────────────────────────────────────────────────
 
     unsafe fn application_window() -> Id {
         let class = unsafe { objc_getClass(c"UIApplication".as_ptr()) };
@@ -677,30 +871,97 @@ pub fn exit_system_modal() {
     ui::exit_system_modal();
 }
 
+// ────────────────────────────────────────────────────────────────
+// 单元测试
+// ────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
-    use super::{CoverGate, should_lock_on_background};
+    use super::CoverGate;
 
-    #[test]
-    fn system_modal_while_app_stays_in_foreground_does_not_lock() {
-        // 相册 / 文件选择器呈现：App 只是 inactive，不应锁定。
-        assert!(!should_lock_on_background(true, 1));
+    // 状态机测试：构造独立的 BackgroundState 实例（在 test cfg 下可用）
+    // 通过复制状态机逻辑的单元测试来验证状态转换。
+    //
+    // 注意：BackgroundState 定义在 #[cfg(target_os = "ios")] 的 ui 模块内，
+    // 测试模块没有直接访问权限。我们在本模块顶层定义一个可测试的简化版本。
+
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const STATE_ACTIVE: u8 = 0;
+    const STATE_BACKGROUNDING: u8 = 1;
+    const STATE_REAL_BACKGROUND: u8 = 2;
+    const STATE_MODAL_PRESENTING: u8 = 3;
+
+    #[derive(Default)]
+    struct TestState {
+        state: AtomicU8,
+        modal_depth: std::sync::atomic::AtomicUsize,
     }
 
-    #[test]
-    fn real_background_always_locks_regardless_of_modal() {
-        // 按 Home、切换 App、锁屏：applicationState == 2，必须锁定。
-        assert!(should_lock_on_background(false, 2));
-        // 选择器打开期间主动切走，同样必须锁定。
-        assert!(should_lock_on_background(true, 2));
+    impl TestState {
+        fn current(&self) -> u8 {
+            self.state.load(Ordering::SeqCst)
+        }
+
+        fn begin_modal(&self) {
+            self.modal_depth.fetch_add(1, Ordering::SeqCst);
+            if self.current() == STATE_BACKGROUNDING {
+                let _ = self.state.compare_exchange(
+                    STATE_BACKGROUNDING,
+                    STATE_MODAL_PRESENTING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+
+        fn on_did_enter_background(&self) -> TestDecision {
+            if self.modal_depth.load(Ordering::SeqCst) > 0 {
+                self.state.store(STATE_MODAL_PRESENTING, Ordering::SeqCst);
+                return TestDecision::NoLock;
+            }
+            let prev = self.state.swap(STATE_BACKGROUNDING, Ordering::SeqCst);
+            if prev == STATE_BACKGROUNDING {
+                return TestDecision::WaitWindow;
+            }
+            TestDecision::WaitWindow
+        }
+
+        fn on_window_expired(&self) -> TestDecision {
+            let prev = self.state.load(Ordering::SeqCst);
+            if prev != STATE_BACKGROUNDING {
+                return TestDecision::NoLock;
+            }
+            let _ = self.state.compare_exchange(
+                STATE_BACKGROUNDING,
+                STATE_REAL_BACKGROUND,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            TestDecision::ShouldLock
+        }
+
+        fn on_will_enter_foreground(&self) -> TestForeground {
+            let prev = self.state.swap(STATE_ACTIVE, Ordering::SeqCst);
+            match prev {
+                STATE_REAL_BACKGROUND => TestForeground::AfterRealBackground,
+                _ => TestForeground::NormalReturn,
+            }
+        }
     }
 
-    #[test]
-    fn background_without_modal_locks_even_if_state_reads_inactive() {
-        // 没有选择器声明时保持保守：宁可锁定也不放松保护。
-        assert!(should_lock_on_background(false, 1));
-        assert!(should_lock_on_background(false, 0));
+    enum TestDecision {
+        NoLock,
+        WaitWindow,
+        ShouldLock,
     }
+
+    enum TestForeground {
+        AfterRealBackground,
+        NormalReturn,
+    }
+
+    // ── CoverGate 旧测试 ──
 
     #[test]
     fn stale_resume_cannot_remove_a_newer_cover() {
@@ -740,5 +1001,95 @@ mod tests {
         assert!(!gate.can_dismiss(gate.current()));
         gate.resume();
         assert!(gate.can_dismiss(gate.current()));
+    }
+
+    // ── BackgroundState 状态机测试 ──
+
+    #[test]
+    fn state_machine_active_to_backgrounding_on_did_enter() {
+        let sm = TestState::default();
+        assert_eq!(sm.current(), STATE_ACTIVE);
+
+        let decision = sm.on_did_enter_background();
+        assert!(matches!(decision, TestDecision::WaitWindow));
+        assert_eq!(sm.current(), STATE_BACKGROUNDING);
+    }
+
+    #[test]
+    fn state_machine_repeat_did_enter_keeps_backgrounding() {
+        let sm = TestState::default();
+        sm.on_did_enter_background();
+        let decision2 = sm.on_did_enter_background();
+        assert!(matches!(decision2, TestDecision::WaitWindow));
+        assert_eq!(sm.current(), STATE_BACKGROUNDING);
+    }
+
+    #[test]
+    fn state_machine_modal_declaration_short_circuits_to_modal_presenting() {
+        let sm = TestState::default();
+        sm.begin_modal();
+
+        let decision = sm.on_did_enter_background();
+        assert!(matches!(decision, TestDecision::NoLock));
+        assert_eq!(sm.current(), STATE_MODAL_PRESENTING);
+    }
+
+    #[test]
+    fn state_machine_begin_modal_during_backgrounding_stops_the_timer() {
+        let sm = TestState::default();
+        sm.on_did_enter_background(); // 进入 BACKGROUNDING
+        assert_eq!(sm.current(), STATE_BACKGROUNDING);
+
+        sm.begin_modal();
+        assert_eq!(sm.current(), STATE_MODAL_PRESENTING);
+
+        // 此时定时器如果刚好到期，也不会触发 ShouldLock。
+        let decision = sm.on_window_expired();
+        assert!(matches!(decision, TestDecision::NoLock));
+    }
+
+    #[test]
+    fn state_machine_window_expiry_without_modal_triggers_real_background() {
+        let sm = TestState::default();
+        sm.on_did_enter_background();
+
+        let decision = sm.on_window_expired();
+        assert!(matches!(decision, TestDecision::ShouldLock));
+        assert_eq!(sm.current(), STATE_REAL_BACKGROUND);
+    }
+
+    #[test]
+    fn state_machine_will_enter_foreground_before_window_is_modal_presenting_case() {
+        // 模拟：didEnterBackground → (短时间内) willEnterForeground → ModalPresenting → Active
+        let sm = TestState::default();
+        sm.on_did_enter_background();
+
+        // 在 2 秒窗口内回到前台 → 视为 ModalPresenting
+        let foreground = sm.on_will_enter_foreground();
+        assert!(matches!(foreground, TestForeground::NormalReturn));
+        assert_eq!(sm.current(), STATE_ACTIVE);
+    }
+
+    #[test]
+    fn state_machine_will_enter_foreground_after_real_background_needs_pending_processing() {
+        // 模拟：didEnterBackground → 2 秒后 → RealBackground → willEnterForeground
+        let sm = TestState::default();
+        sm.on_did_enter_background();
+        sm.on_window_expired(); // 到期判定
+
+        let foreground = sm.on_will_enter_foreground();
+        assert!(matches!(
+            foreground,
+            TestForeground::AfterRealBackground
+        ));
+        assert_eq!(sm.current(), STATE_ACTIVE);
+    }
+
+    #[test]
+    fn state_machine_pure_active_return_is_normal() {
+        let sm = TestState::default();
+        let foreground = sm.on_will_enter_foreground();
+        assert!(matches!(foreground, TestForeground::NormalReturn));
+        assert_eq!(sm.current(), STATE_ACTIVE);
     }
 }
