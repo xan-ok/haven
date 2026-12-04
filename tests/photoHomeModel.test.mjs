@@ -36,6 +36,25 @@ test("date, type, favorite and folder filters apply to the full list before pagi
   assert.deepEqual(ids(derivePhotoHome(items, { kind: "photo" }, 60, now)), ["older", "earlier"]);
 });
 
+test("photo search matches names across folders before applying the selected month and page", () => {
+  const july = Array.from({ length: 65 }, (_, index) =>
+    photo(`summer-${index}`, seconds(2026, 7, 3) - index, { name: `Ferry ${index}.jpg` })
+  );
+  const june = photo("trip", seconds(2026, 6), { name: "ferry deck.mov", folderId: "journey" });
+  const older = photo("old", 0, { name: "ferry lights.png" });
+  const files = [...july, june, older, photo("pdf", seconds(2025, 12), { name: "Ferry ticket.pdf" })];
+
+  const all = derivePhotoHome(files, { keyword: "  FeRrY " }, 60);
+  assert.equal(all.total, 67);
+  assert.equal(all.items.length, 60);
+  assert.deepEqual(all.monthIndex.map(({ key }) => key), ["2026-7", "2026-6", "unknown"]);
+
+  const selected = derivePhotoHome(files, { keyword: "ferry", monthKey: "2026-6" }, 60);
+  assert.deepEqual(ids(selected), ["trip"]);
+  assert.equal(selected.total, 1);
+  assert.deepEqual(selected.monthIndex, all.monthIndex);
+});
+
 test("invalid timestamps, including epoch sentinels, group under 日期未知", () => {
   const files = [0, -1, undefined, NaN, seconds(1970, 4), Infinity, "1800000000", Number.MAX_SAFE_INTEGER]
     .map((time, id) => photo(String(id), time));

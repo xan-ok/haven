@@ -53,6 +53,9 @@ const privacyCover = ref(false);
 const showTabs = computed(() =>
   props.ios && showIosNavigation(view.value, privacyCover.value, immersive.value || themeCenterOpen.value),
 );
+const apertureScreen = computed(() =>
+  props.ios && view.value === "unlocked" && iosTab.value !== "settings"
+);
 
 async function selectIosTab(tab) {
   if (!showTabs.value) return;
@@ -60,7 +63,7 @@ async function selectIosTab(tab) {
   if (!target) return;
   iosTab.value = target.tab;
   await nextTick();
-  if (target.tab !== "photos" && showTabs.value && iosTab.value === target.tab && contentView.value) {
+  if (target.tab === "settings" && showTabs.value && iosTab.value === target.tab && contentView.value) {
     contentView.value.scrollTop = target.offset;
   }
 }
@@ -332,7 +335,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main ref="recoveryView" class="haven-screen" :data-vault-view="view">
+  <main ref="recoveryView" class="haven-screen" :class="{ 'haven-aperture-screen': apertureScreen }" :data-vault-view="view">
     <div v-if="privacyCover" class="haven-privacy-cover" aria-hidden="true">
       <div class="haven-privacy-cover__inner">
         <div class="haven-mark" aria-hidden="true">
@@ -427,7 +430,6 @@ onBeforeUnmount(() => {
       @appearance="themeCenterOpen = true"
       @opened="handleRestoredOpened"
       @immersive="immersive = $event"
-      @search="selectIosTab('search')"
     />
 
     <section
@@ -513,6 +515,7 @@ onBeforeUnmount(() => {
     </footer>
     </div>
 
+    <div v-if="ios" v-show="showTabs && apertureScreen" id="ios-task-dock"></div>
     <IosTabBar v-if="showTabs" :active="iosTab" @select="selectIosTab" />
     <ThemeCenter v-model:show="themeCenterOpen" />
   </main>

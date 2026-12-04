@@ -16,14 +16,13 @@ test("only the native iOS platform selects the mobile entry", () => {
   assert.equal(isIosPlatform(null), false);
 });
 
-test("all four destinations restore their own scroll in the same unlock session", () => {
+test("three destinations restore their own scroll in the same unlock session", () => {
   const nav = createIosNavigation();
-  assert.deepEqual(IOS_TABS.map(({ id }) => id), ["photos", "files", "search", "settings"]);
+  assert.deepEqual(IOS_TABS.map(({ id }) => id), ["photos", "files", "settings"]);
   assert.deepEqual(nav.select("files", 90), { tab: "files", offset: 0 });
-  assert.deepEqual(nav.select("search", 50), { tab: "search", offset: 0 });
-  assert.deepEqual(nav.select("settings", 28), { tab: "settings", offset: 0 });
+  assert.deepEqual(nav.select("settings", 50), { tab: "settings", offset: 0 });
   assert.deepEqual(nav.select("photos", 12), { tab: "photos", offset: 90 });
-  assert.deepEqual(nav.select("search", 91), { tab: "search", offset: 28 });
+  assert.deepEqual(nav.select("files", 91), { tab: "files", offset: 50 });
   assert.equal(nav.select("search", 1), null);
   assert.equal(nav.select("unknown", 1), null);
 });
@@ -31,7 +30,7 @@ test("all four destinations restore their own scroll in the same unlock session"
 test("locking resets tab context and a remount starts with a clean workspace", () => {
   const nav = createIosNavigation();
   nav.select("files", 80);
-  nav.select("search", 120);
+  nav.select("settings", 120);
   assert.equal(nav.reset(), "photos");
   assert.deepEqual(nav.select("files", 0), { tab: "files", offset: 0 });
   assert.deepEqual(createIosNavigation().select("files", 0), { tab: "files", offset: 0 });

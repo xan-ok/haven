@@ -1,10 +1,15 @@
 <script setup>
-import { onBeforeUnmount, watchEffect } from "vue";
+import { computed, onBeforeUnmount, watchEffect } from "vue";
 import HomeView from "../views/HomeView.vue";
+import { activeTheme } from "../theme/manager.js";
 import { iosThemeCss } from "./appearance.js";
 import "./iosShell.css";
+import "./aperture.css";
 
 const props = defineProps({ darkDefault: Boolean });
+const aperturePalette = computed(() =>
+  props.darkDefault ? "ink" : activeTheme.value.id === "snow" ? "paper" : "custom"
+);
 
 // Existing dialogs teleport to body. Apply the same platform-only tokens there
 // so dialogs and the underlying workspace always have the same theme.
@@ -35,7 +40,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="ios-shell">
+  <div class="ios-shell" :data-aperture-palette="aperturePalette">
     <HomeView ios />
   </div>
 </template>

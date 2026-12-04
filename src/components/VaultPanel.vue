@@ -5,6 +5,7 @@ import FileDetailsDialog from "./FileDetailsDialog.vue";
 import PdfPreview from "./PdfPreview.vue";
 import VideoPreview from "./VideoPreview.vue";
 import PhotoHome from "../ios/PhotoHome.vue";
+import FileHome from "../ios/FileHome.vue";
 import { fileTypeCategory, fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
 import { IOS_TABS } from "../lib/iosWorkspace.js";
 import { createFileDetails } from "../lib/fileDetails.js";
@@ -53,6 +54,7 @@ import {
   deleteFile,
   deleteFolder,
   discardMobileExport,
+  discardMobileImportCopies,
   exportFile,
   getPlatformInfo,
   importFiles,
@@ -88,7 +90,7 @@ const props = defineProps({
   vaultPath: { type: String, default: "" },
   iosTab: { type: String, default: "" },
 });
-const emit = defineEmits(["lock", "disconnected", "appearance", "opened", "immersive", "search"]);
+const emit = defineEmits(["lock", "disconnected", "appearance", "opened", "immersive"]);
 
 const PAGE_SIZE = 60;
 const TYPE_OPTIONS = [
@@ -144,6 +146,8 @@ const browseState = ref({
   isFiltering: false,
 });
 const importing = ref(false);
+const iosImportDialog = ref(null);
+const iosImportChoosing = ref(false);
 const mobile = ref(Boolean(props.iosTab));
 const dropState = ref({ active: false, count: 0 });
 const viewMode = ref("list");
@@ -212,13 +216,9 @@ const restoreDialog = ref({ ...IDLE_RESTORE_DIALOG });
 
 const iosSettings = computed(() => props.iosTab === "settings");
 const iosPhotos = computed(() => props.iosTab === "photos");
-const compactIosFilters = computed(() => props.iosTab === "files");
-const iosFiltersOpen = ref(false);
-const iosFiltersActive = computed(() => {
-  const query = browseState.value.query;
-  return query.favoriteOnly || query.type !== DEFAULT_QUERY.type ||
-    query.sortKey !== DEFAULT_QUERY.sortKey || query.sortDirection !== DEFAULT_QUERY.sortDirection;
-});
+const iosFiles = computed(() => props.iosTab === "files");
+const iosAperture = computed(() => iosPhotos.value || iosFiles.value);
+const iosImportDisabled = computed(() => backupInFlight.value || iosImportChoosing.value);
 const iosTitle = computed(() => IOS_TABS.find(({ id }) => id === props.iosTab)?.label);
 const iosImmersive = computed(
   () =>
@@ -252,14 +252,14 @@ let lastItems = null;
 let exportDialogOpen = false;
 let selectStemPending = false;
 const highlightTimers = new Map();
-const iosBrowsePreferences = new Map();
-// Settings doesn't own a separate list; retain the most recent browse scope there.
-let iosBrowseTab = "";
 
 const files = computed(() => listState.value.items);
-const photoFiles = computed(() => filesInBrowseScope(files.value, "photos"));
+const photoFiles = computed(() => files.value.filter(({ name }) => {
+  const category = fileTypeCategory(name);
+  return category === "image" || category === "video";
+}));
 const videoDurations = ref(new Map());
-const photoSelectionBusy = computed(() =>
+const iosSelectionBusy = computed(() =>
   batchState.value.busy || batchExportState.value.status === "running" ||
   deleteState.value.busy || renameState.value.busy || moveState.value.busy ||
   folderDialog.value.busy
@@ -291,43 +291,15 @@ const browser = createFileBrowser({
     if (!alive) return;
     browseState.value = next;
     // 搜索、筛选、排序或刷新后，隐藏条目的选择立即失效。
-    if (!iosPhotos.value) selection.reconcile(next.visible.map((file) => file.id));
+    if (!props.iosTab) selection.reconcile(next.visible.map((file) => file.id));
   },
 });
 
-function filesInBrowseScope(items, tab) {
-  if (tab !== "photos") return items;
-  return items.filter(({ name }) => {
-    const category = fileTypeCategory(name);
-    return category === "image" || category === "video";
-  });
-}
-
-watch(
-  () => props.iosTab,
-  (tab) => {
-    if (!tab) return;
-    iosFiltersOpen.value = false;
-    if (tab === iosBrowseTab) {
-      loadVisibleThumbnails();
-      return;
-    }
-    if (iosBrowseTab) {
-      iosBrowsePreferences.set(iosBrowseTab, {
-        query: { ...browseState.value.query },
-        mode: viewMode.value,
-      });
-    }
-    selection.clear();
-    thumbnails.releaseAll();
-    if (tab === "settings") return;
-    iosBrowseTab = tab;
-    const preferences = iosBrowsePreferences.get(tab);
-    browser.setQuery(preferences?.query ?? DEFAULT_QUERY);
-    browser.setFiles(filesInBrowseScope(files.value, tab));
-    setViewMode(preferences?.mode ?? (tab === "photos" ? "grid" : "list"));
-  }
-);
+watch(() => props.iosTab, (tab, previousTab) => {
+  if (!tab && !previousTab) return;
+  selection.clear();
+  closeIosImportDialog();
+});
 
 const dragDrop = createDragDropController({
   notify: (next) => {
@@ -351,7 +323,7 @@ const listStore = createFileListStore({
     // 仅在文件集合真正变化时重置分页；加载中/错误状态不应打断“显示更多”。
     if (next.items !== lastItems) {
       lastItems = next.items;
-      browser.setFiles(filesInBrowseScope(next.items, iosBrowseTab));
+      if (!props.iosTab) browser.setFiles(next.items);
       if (videoDurations.value.size > 0) {
         const ids = new Set(next.items.filter(({ name }) => isVideoName(name)).map(({ id }) => id));
         for (const id of videoDurations.value.keys()) {
@@ -468,7 +440,7 @@ function isImageFile(file) {
 }
 
 function loadVisibleThumbnails() {
-  if (viewMode.value !== "grid" || iosSettings.value || iosPhotos.value) return;
+  if (viewMode.value !== "grid" || props.iosTab) return;
   for (const file of browseState.value.visible) thumbnails.request(file);
 }
 
@@ -656,9 +628,6 @@ async function handleDeleteFolder(folder) {
     if (!alive) return;
     folders.value = folders.value.filter((item) => item.id !== folder.id);
     if (activeFolderId.value === folder.id) browser.setQuery({ folderId: null });
-    for (const { query } of iosBrowsePreferences.values()) {
-      if (query.folderId === folder.id) query.folderId = null;
-    }
     message.success(`已删除空文件夹「${folder.name}」。`);
   } catch (err) {
     if (!alive) return;
@@ -951,12 +920,12 @@ function handleToggleSelect(file, checked) {
   selection.toggle(file.id, checked === true);
 }
 
-function reconcilePhotoSelection(ids) {
-  if (iosPhotos.value) selection.reconcile(ids);
+function reconcileIosSelection(tab, ids) {
+  if (props.iosTab === tab) selection.reconcile(ids);
 }
 
-function selectLoadedPhotos(items) {
-  if (iosPhotos.value && !photoSelectionBusy.value) {
+function selectLoadedIosFiles(tab, items) {
+  if (props.iosTab === tab && !iosSelectionBusy.value) {
     selection.selectAll(items.map(({ id }) => id));
   }
 }
@@ -1321,6 +1290,35 @@ async function handleImportFromPhotos() {
   const paths = await chooseMediaFiles("选择要导入的照片或视频");
   if (!paths.length) return;
   await runImport(paths);
+}
+
+function openIosImportDialog() {
+  if (!iosAperture.value || iosImportDisabled.value || importing.value) return;
+  const dialog = iosImportDialog.value;
+  if (dialog?.isConnected && !dialog.open) dialog.showModal();
+}
+
+function closeIosImportDialog() {
+  const dialog = iosImportDialog.value;
+  if (dialog?.open) dialog.close();
+}
+
+async function chooseIosImportSource(source) {
+  if (!iosImportDialog.value?.open || iosImportDisabled.value || importing.value) return;
+  iosImportChoosing.value = true;
+  closeIosImportDialog();
+  try {
+    const paths = source === "photos"
+      ? await chooseMediaFiles("选择要导入的照片或视频")
+      : await chooseFiles("选择要导入保险库的文件");
+    if (!paths.length) return;
+    if (alive) await runImport(paths);
+    else await discardMobileImportCopies(paths);
+  } catch {
+    if (alive) message.error("无法打开导入选择器，请重试。");
+  } finally {
+    iosImportChoosing.value = false;
+  }
 }
 
 /** FR-38：选择一个或多个文件夹，由 Rust 递归展开后走同一导入流程。 */
@@ -1727,6 +1725,7 @@ function resetTransientUi() {
   folderDialog.value = { ...IDLE_FOLDER_DIALOG };
   restoreDialog.value = { ...IDLE_RESTORE_DIALOG };
   moveState.value = { ...IDLE_MOVE_STATE };
+  closeIosImportDialog();
   dragDrop.leave();
   thumbnails.releaseAll();
   videoDurations.value.clear();
@@ -1807,10 +1806,6 @@ function handleKeydown(event) {
 }
 
 onMounted(async () => {
-  if (props.iosTab && props.iosTab !== "settings" && !iosBrowseTab) {
-    iosBrowseTab = props.iosTab;
-    if (iosBrowseTab === "photos") setViewMode("grid");
-  }
   window.addEventListener("keydown", handleKeydown);
   stopVaultUnavailableWatch = onVaultUnavailable(handleVaultUnavailable);
   // If locking unmounts this panel while Tauri registers a listener, discard
@@ -1838,7 +1833,7 @@ onBeforeUnmount(() => {
   alive = false;
   videoDurations.value.clear();
   answerBackupVerification(false);
-  iosBrowsePreferences.clear();
+  closeIosImportDialog();
   deletion.dispose();
   batchDeletion.dispose();
   batchExport.dispose();
@@ -1865,10 +1860,10 @@ onBeforeUnmount(() => {
 <template>
   <section
     class="haven-card haven-card--wide haven-card--vault"
-    :class="{ 'haven-vault--ios': iosTab }"
+    :class="{ 'haven-vault--ios': iosTab, 'haven-aperture': iosAperture }"
     aria-labelledby="vault-title"
   >
-    <div v-if="!iosPhotos" class="haven-vault__head">
+    <div v-if="!iosAperture" class="haven-vault__head">
       <h1
         id="vault-title"
         class="haven-section-title"
@@ -1890,19 +1885,6 @@ onBeforeUnmount(() => {
         </button>
         <span class="haven-vault__status">已解锁</span>
       </div>
-    </div>
-
-    <div v-if="iosTab === 'files'" class="haven-ios-workspace-actions">
-      <n-button type="primary" :loading="importing" :disabled="backupInFlight" @click="handleImport">
-        导入文件
-      </n-button>
-      <n-button
-        v-if="iosTab === 'files' && files.length === 0 && folders.length === 0"
-        secondary
-        @click="openCreateFolder"
-      >
-        新建文件夹
-      </n-button>
     </div>
 
     <div v-if="dropState.active" class="haven-dropzone" role="status" aria-live="polite">
@@ -2113,19 +2095,18 @@ onBeforeUnmount(() => {
       :loading="listState.loading"
       :error="listState.error?.code !== 'NOT_UNLOCKED' ? listState.error?.message : undefined"
       :importing="importing"
-      :import-disabled="backupInFlight"
+      :import-disabled="iosImportDisabled"
       :durations="videoDurations"
       :selected-ids="selectionState.idSet"
-      :selection-busy="photoSelectionBusy"
+      :selection-busy="iosSelectionBusy"
       :highlighted="highlighted"
-      @active-ids="reconcilePhotoSelection"
-      @import="handleImportFromPhotos"
-      @search="emit('search')"
+      @active-ids="reconcileIosSelection('photos', $event)"
+      @import="openIosImportDialog"
       @lock="handleLock"
       @retry="refresh()"
       @open="handleFileClick"
       @select="handleToggleSelect"
-      @select-loaded="selectLoadedPhotos"
+      @select-loaded="selectLoadedIosFiles('photos', $event)"
       @clear-selection="selection.clear()"
       @batch-move="requestBatchMove"
       @batch-delete="requestBatchDelete"
@@ -2140,7 +2121,66 @@ onBeforeUnmount(() => {
       @delete-folder="handleDeleteFolder"
     />
 
-    <template v-if="!iosSettings && !iosPhotos">
+    <FileHome
+      v-if="iosTab"
+      v-show="iosFiles"
+      :files="files"
+      :folders="folders"
+      :active="iosFiles"
+      :loading="listState.loading"
+      :error="listState.error?.code !== 'NOT_UNLOCKED' ? listState.error?.message : undefined"
+      :importing="importing"
+      :import-disabled="iosImportDisabled"
+      :selected-ids="selectionState.idSet"
+      :selection-busy="iosSelectionBusy"
+      :highlighted="highlighted"
+      @active-ids="reconcileIosSelection('files', $event)"
+      @import="openIosImportDialog"
+      @lock="handleLock"
+      @retry="refresh()"
+      @open="handleFileClick"
+      @select="handleToggleSelect"
+      @select-loaded="selectLoadedIosFiles('files', $event)"
+      @clear-selection="selection.clear()"
+      @batch-move="requestBatchMove"
+      @batch-delete="requestBatchDelete"
+      @favorite="handleToggleFavorite"
+      @details="handleDetailsClick"
+      @rename="requestRename"
+      @move="requestMove"
+      @export="handleExport"
+      @delete="requestDelete"
+      @create-folder="openCreateFolder"
+      @rename-folder="openRenameFolder"
+      @delete-folder="handleDeleteFolder"
+    />
+
+    <dialog
+      v-if="iosTab"
+      ref="iosImportDialog"
+      class="aperture-import-dialog"
+      aria-labelledby="aperture-import-title"
+      aria-describedby="aperture-import-location"
+      @click.self="closeIosImportDialog"
+    >
+      <div class="aperture-import-panel">
+        <header class="aperture-import-heading">
+          <h2 id="aperture-import-title">选择导入来源</h2>
+          <button type="button" autofocus @click="closeIosImportDialog">取消</button>
+        </header>
+        <p id="aperture-import-location">导入位置：保险库根目录</p>
+        <button type="button" class="aperture-import-source" @click="chooseIosImportSource('photos')">
+          <span>系统相册</span>
+          <span>照片和视频</span>
+        </button>
+        <button type="button" class="aperture-import-source" @click="chooseIosImportSource('files')">
+          <span>文件</span>
+          <span>浏览系统文件</span>
+        </button>
+      </div>
+    </dialog>
+
+    <template v-if="!iosTab">
     <div v-if="listState.loading && files.length === 0" class="haven-empty" role="status">
       <p class="haven-empty__title">正在读取保险库…</p>
     </div>
@@ -2156,11 +2196,10 @@ onBeforeUnmount(() => {
       >
     </div>
 
-    <div v-else-if="files.length === 0 && !(iosTab === 'files' && folders.length > 0)" class="haven-empty">
+    <div v-else-if="files.length === 0" class="haven-empty">
       <p class="haven-empty__title">保险库里还没有文件</p>
       <p class="haven-empty__text">
-        <template v-if="iosTab === 'search'">导入文件后，即可按文件名查找。</template>
-        <template v-else>点击「导入文件」选择文件<template v-if="!mobile">，或用「导入文件夹」递归导入其中的普通文件</template>。</template>
+        点击「导入文件」选择文件<template v-if="!mobile">，或用「导入文件夹」递归导入其中的普通文件</template>。
         <br />
         原文件会保留在原来的位置，不会被自动删除。
       </p>
@@ -2175,7 +2214,7 @@ onBeforeUnmount(() => {
         <button type="button" class="haven-link-button" @click="refresh()">重试</button>
       </p>
 
-      <div v-if="iosTab !== 'search'" class="haven-folders" aria-label="文件夹">
+      <div class="haven-folders" aria-label="文件夹">
         <div class="haven-folders__list">
           <button
             type="button"
@@ -2247,7 +2286,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="haven-toolbar" :class="{ 'haven-toolbar--ios-compact': compactIosFilters }">
+      <div class="haven-toolbar">
         <n-input
           class="haven-toolbar__search"
           :value="browseState.query.keyword"
@@ -2256,17 +2295,6 @@ onBeforeUnmount(() => {
           :input-props="{ id: 'haven-search', 'aria-label': '搜索文件名' }"
           @update:value="handleKeyword"
         />
-        <button
-          v-if="compactIosFilters"
-          type="button"
-          class="haven-toolbar__filter-toggle"
-          :class="{ 'is-active': iosFiltersActive }"
-          :aria-expanded="iosFiltersOpen"
-          @click="iosFiltersOpen = !iosFiltersOpen"
-        >
-          {{ iosFiltersOpen ? "收起" : iosFiltersActive ? "筛选 · 已应用" : "筛选与排序" }}
-        </button>
-        <template v-if="!compactIosFilters || iosFiltersOpen">
           <div class="haven-view-toggle" role="group" aria-label="收藏筛选">
             <button
               type="button"
@@ -2321,7 +2349,6 @@ onBeforeUnmount(() => {
               网格
             </button>
           </div>
-        </template>
       </div>
 
       <div class="haven-list-status">
@@ -3171,3 +3198,78 @@ onBeforeUnmount(() => {
     </Teleport>
   </section>
 </template>
+
+<style scoped>
+.aperture-import-dialog {
+  position: fixed;
+  inset-block: auto 0;
+  inset-inline: 0;
+  width: min(100%, 640px);
+  max-width: none;
+  max-height: calc(100dvh - env(safe-area-inset-top) - 24px);
+  padding: 0;
+  margin: 0 auto;
+  overflow-y: auto;
+  border: 1px solid var(--aperture-line, var(--haven-line));
+  border-radius: 18px 18px 0 0;
+  background: var(--aperture-surface, var(--haven-surface-solid));
+  color: var(--aperture-ink, var(--haven-ink));
+}
+
+.aperture-import-dialog::backdrop {
+  background: rgb(8 14 19 / 62%);
+}
+
+.aperture-import-panel {
+  padding: 12px max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom))
+    max(16px, env(safe-area-inset-left));
+}
+
+.aperture-import-heading,
+.aperture-import-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aperture-import-heading h2 {
+  margin: 0;
+  font-size: 1.125rem;
+  line-height: 1.3;
+}
+
+.aperture-import-panel p,
+.aperture-import-source span + span {
+  color: var(--aperture-muted, var(--haven-ink-soft));
+  font-size: 0.875rem;
+}
+
+.aperture-import-panel p {
+  margin: 0 0 8px;
+}
+
+.aperture-import-panel button {
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.aperture-import-panel button:focus-visible {
+  outline: 2px solid var(--aperture-accent, var(--haven-accent));
+  outline-offset: -2px;
+}
+
+.aperture-import-panel .aperture-import-source {
+  inline-size: 100%;
+  min-block-size: 54px;
+  flex-wrap: wrap;
+  padding-inline: 0;
+  border-block-start: 1px solid var(--aperture-line, var(--haven-line));
+  text-align: start;
+}
+</style>

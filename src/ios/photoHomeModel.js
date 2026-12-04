@@ -1,4 +1,5 @@
 import { fileTypeCategory } from "../lib/fileFormat.js";
+import { matchesKeyword } from "../lib/fileBrowser.js";
 
 export const PHOTO_PAGE_SIZE = 60;
 
@@ -31,6 +32,7 @@ export function derivePhotoHome(files, filters = {}, loadedCount = PHOTO_PAGE_SI
     if (filters.kind === "video" && category !== "video") continue;
     if (filters.favoriteOnly && !file.favorite) continue;
     if (filters.folderId && file.folderId !== filters.folderId) continue;
+    if (filters.keyword && !matchesKeyword(file.name, filters.keyword)) continue;
     const date = localDate(file.importedAt);
     if (matchesRange(date, filters.range, now)) matching.push({ file, date });
   }
@@ -39,9 +41,21 @@ export function derivePhotoHome(files, filters = {}, loadedCount = PHOTO_PAGE_SI
     left.file.id.localeCompare(right.file.id)
   );
 
+  const monthIndex = new Map();
+  const scoped = [];
+  for (const entry of matching) {
+    const { date } = entry;
+    const year = date?.getFullYear();
+    const month = date && date.getMonth() + 1;
+    const key = date ? `${year}-${month}` : "unknown";
+    if (!monthIndex.has(key)) {
+      monthIndex.set(key, { key, label: date ? `${year} 年 ${month} 月` : "日期未知" });
+    }
+    if (!filters.monthKey || key === filters.monthKey) scoped.push(entry);
+  }
   const years = [];
   const items = [];
-  for (const { file, date } of matching.slice(0, loadedCount)) {
+  for (const { file, date } of scoped.slice(0, loadedCount)) {
     const yearKey = date ? String(date.getFullYear()) : "unknown";
     const month = date ? date.getMonth() + 1 : null;
     let year = years.at(-1);
@@ -58,7 +72,11 @@ export function derivePhotoHome(files, filters = {}, loadedCount = PHOTO_PAGE_SI
     section.items.push(file);
     items.push(file);
   }
-  return { years, items, total: matching.length, matched: matching.map(({ file }) => file) };
+  return {
+    years, items, total: scoped.length,
+    matched: scoped.map(({ file }) => file),
+    monthIndex: [...monthIndex.values()],
+  };
 }
 
 export function createPhotoLongPress({

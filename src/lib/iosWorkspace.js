@@ -1,7 +1,6 @@
 export const IOS_TABS = Object.freeze([
   { id: "photos", label: "照片" },
   { id: "files", label: "文件" },
-  { id: "search", label: "搜索" },
   { id: "settings", label: "设置" },
 ]);
 

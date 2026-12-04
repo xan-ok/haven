@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import ApertureTaskDock from "./ApertureTaskDock.vue";
 import { fileTypeCategory } from "../lib/fileFormat.js";
+import { normalizeKeyword } from "../lib/fileBrowser.js";
 import { createThumbnailController } from "../lib/thumbnailController.js";
 import { previewThumbnail } from "../lib/vaultClient.js";
 import { createPhotoLongPress, derivePhotoHome, PHOTO_PAGE_SIZE } from "./photoHomeModel.js";
@@ -21,7 +23,7 @@ const props = defineProps({
 });
 
 const emit = defineEmits([
-  "import", "search", "retry", "lock", "open", "select", "select-loaded",
+  "import", "retry", "lock", "open", "select", "select-loaded",
   "clear-selection", "batch-move", "batch-delete", "favorite", "details",
   "rename", "move", "export", "delete", "active-ids", "create-folder",
   "rename-folder", "delete-folder",
@@ -29,7 +31,9 @@ const emit = defineEmits([
 
 const MEDIA = [["all", "全部"], ["photo", "照片"], ["video", "视频"]];
 const RANGES = [["all", "全部时间"], ["month", "本月"], ["year", "今年"], ["prior", "去年"]];
-const DEFAULT_FILTER = Object.freeze({ kind: "all", range: "all", favoriteOnly: false, folderId: null });
+const DEFAULT_FILTER = Object.freeze({
+  kind: "all", range: "all", favoriteOnly: false, folderId: null, keyword: "", monthKey: null,
+});
 const ACTIONS = [
   ["favorite", "收藏"], ["details", "详情"], ["rename", "重命名"],
   ["move", "移动"], ["export", "导出"], ["delete", "删除"],
@@ -42,6 +46,8 @@ const loadedCount = ref(PHOTO_PAGE_SIZE);
 const now = ref(new Date());
 const filters = ref({ ...DEFAULT_FILTER });
 const draft = ref({ ...DEFAULT_FILTER });
+const searchDraft = ref("");
+const searchInput = ref(null);
 const sheet = ref("");
 const itemId = ref(null);
 const thumbnailState = ref({});
@@ -51,13 +57,32 @@ const timeline = computed(() => derivePhotoHome(props.files, filters.value, load
 const folder = computed(() => props.folders.find(({ id }) => id === filters.value.folderId));
 const selectedItem = computed(() => props.files.find(({ id }) => id === itemId.value));
 const selectedCount = computed(() => props.selectedIds.size);
+const singleSelectedItem = computed(() =>
+  selectedCount.value === 1 ? props.files.find(({ id }) => props.selectedIds.has(id)) : undefined
+);
 const allLoadedSelected = computed(() =>
   timeline.value.items.length > 0 && timeline.value.items.every(({ id }) => props.selectedIds.has(id))
 );
 const filterSummary = computed(() => [
   filters.value.kind !== "all" && MEDIA.find(([value]) => value === filters.value.kind)?.[1],
   filters.value.range !== "all" && RANGES.find(([value]) => value === filters.value.range)?.[1],
+  filters.value.favoriteOnly && "收藏",
+  folder.value?.name,
 ].filter(Boolean).join(" · "));
+const monthLabel = computed(() =>
+  timeline.value.monthIndex.find(({ key }) => key === filters.value.monthKey)?.label
+);
+const sheetTitle = computed(() => {
+  switch (sheet.value) {
+    case "filter": return "筛选照片";
+    case "folders": return "文件夹";
+    case "search": return "搜索照片";
+    case "dates": return "时间索引";
+    case "selection": return "选择操作";
+    case "file": return selectedItem.value?.name;
+    default: return "";
+  }
+});
 
 let viewport;
 let observer;
@@ -116,6 +141,7 @@ function releaseThumbnails() {
 function handleVisibility() {
   if (document.hidden) {
     longPress.stop();
+    closeSheet();
     releaseThumbnails();
   } else {
     observeTiles();
@@ -142,8 +168,8 @@ const vObservePhoto = {
 };
 
 function currentFilterKey() {
-  const { kind, range, favoriteOnly, folderId } = filters.value;
-  return JSON.stringify([kind, range, favoriteOnly, folderId]);
+  const { kind, range, favoriteOnly, folderId, keyword, monthKey } = filters.value;
+  return JSON.stringify([kind, range, favoriteOnly, folderId, keyword, monthKey]);
 }
 
 function rememberPosition() {
@@ -248,11 +274,13 @@ function openSheet(name, file) {
   longPress.stop();
   sheet.value = name;
   if (name === "filter") draft.value = { ...filters.value };
+  if (name === "search") searchDraft.value = filters.value.keyword;
   if (file) itemId.value = file.id;
   void nextTick(() => {
     if (!props.active || sheet.value !== name) return;
     syncVisualViewport();
     dialog.value?.showModal();
+    if (name === "search") searchInput.value?.focus();
   });
 }
 
@@ -264,12 +292,22 @@ function closeSheet() {
 
 function applyFilters() {
   closeSheet();
-  changeFilters(draft.value);
+  changeFilters({ ...draft.value, monthKey: null });
+}
+
+function applySearch(keyword) {
+  closeSheet();
+  changeFilters({ keyword: normalizeKeyword(keyword), monthKey: null });
+}
+
+function selectMonth(monthKey) {
+  closeSheet();
+  changeFilters({ monthKey });
 }
 
 function selectFolder(folderId) {
   closeSheet();
-  changeFilters({ folderId });
+  changeFilters({ folderId, monthKey: null });
 }
 
 function fileAction(action) {
@@ -281,6 +319,16 @@ function fileAction(action) {
 function folderAction(action, folder) {
   closeSheet();
   emit(action, folder);
+}
+
+function choosePhotos() {
+  closeSheet();
+  selecting.value = true;
+}
+
+function deleteSelection() {
+  closeSheet();
+  emit("batch-delete");
 }
 
 watch(() => [props.active, timeline.value.items], ([active, items]) => {
@@ -309,7 +357,11 @@ watch(() => props.files, () => {
 });
 
 watch(() => props.folders, () => {
-  if (filters.value.folderId && !folder.value) changeFilters({ folderId: null });
+  if (filters.value.folderId && !folder.value) changeFilters({ folderId: null, monthKey: null });
+});
+
+watch(() => props.selectionBusy, (busy, wasBusy) => {
+  if (wasBusy && !busy && selecting.value && !selectedCount.value) exitSelection();
 });
 
 onMounted(() => {
@@ -338,63 +390,20 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" class="photo-home">
     <header class="photo-home__header">
-      <div class="photo-home__mast">
-        <span class="photo-home__brand">
-          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1zM9 11v6m6-6v6m-6-3h6"/></svg>
-          HAVEN
-        </span>
-        <div class="photo-home__mast-actions">
-          <button v-if="!selecting" type="button" class="photo-home__quiet" aria-label="锁定保险库" @click="emit('lock')">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 3v3"/></svg>
-          </button>
-          <button v-if="selecting" type="button" :disabled="selectionBusy" @click="exitSelection">完成</button>
-          <button v-else type="button" :disabled="!timeline.items.length" @click="selecting = true">选择</button>
-        </div>
-      </div>
       <div class="photo-home__heading">
         <h1 :id="active ? 'vault-title' : undefined" :aria-live="selecting ? 'polite' : undefined">
           {{ selecting ? `已选 ${selectedCount} 项` : "照片" }}
         </h1>
-        <button
-          v-if="!selecting"
-          type="button"
-          class="photo-home__import"
-          :disabled="importDisabled || importing"
-          aria-label="从相册导入"
-          @click="emit('import')"
-        >
-          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-          {{ importing ? "正在导入…" : "导入" }}
-        </button>
       </div>
-      <p class="photo-home__order">
-        按导入时间 · 最新优先
-        <span v-if="filterSummary"> · {{ filterSummary }}</span>
-        <span v-if="folder"> · {{ folder.name }}</span>
+      <p v-if="filters.keyword || filterSummary || monthLabel" class="photo-home__query" aria-live="polite">
+        <span v-if="filters.keyword">搜索「{{ filters.keyword }}」</span>
+        <span v-if="filterSummary">{{ filterSummary }}</span>
+        <span v-if="monthLabel">{{ monthLabel }}</span>
       </p>
-      <div v-if="!selecting" class="photo-home__tools" aria-label="照片工具">
-        <button
-          type="button"
-          class="photo-home__tool photo-home__tool--primary"
-          aria-haspopup="dialog"
-          :aria-pressed="Boolean(filterSummary)"
-          @click="openSheet('filter')"
-        ><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16M9 4v4m6 2v4m-5 2v4"/></svg>筛选</button>
-        <button type="button" class="photo-home__tool photo-home__tool--primary" @click="emit('search')">
-          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>搜索
-        </button>
-        <div class="photo-home__secondary">
-          <button type="button" class="photo-home__tool photo-home__quiet" :aria-pressed="filters.favoriteOnly" @click="changeFilters({ favoriteOnly: !filters.favoriteOnly })">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/></svg>收藏
-          </button>
-          <button type="button" class="photo-home__tool photo-home__quiet" aria-haspopup="dialog" @click="openSheet('folders')">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>文件夹
-          </button>
-        </div>
-      </div>
     </header>
 
     <div class="photo-home__content" :aria-busy="loading">
+      <p v-if="!timeline.items.length" class="photo-home__query">按导入时间</p>
       <div v-if="error" class="photo-home__state" role="alert">
         <strong>照片加载失败</strong>
         <p>{{ error }}</p>
@@ -410,12 +419,17 @@ onBeforeUnmount(() => {
         <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m3 16 5-5 4 4 3-3 6 6"/><circle cx="15.5" cy="8.5" r="1"/></svg>
         <strong>{{ files.length ? "没有匹配的照片与视频" : "还没有照片与视频" }}</strong>
         <button v-if="files.length" type="button" class="photo-home__tool--primary" @click="changeFilters(DEFAULT_FILTER)">清除条件</button>
-        <button v-else type="button" class="photo-home__import" :disabled="importDisabled || importing" @click="emit('import')">{{ importing ? "正在导入…" : "从相册导入" }}</button>
+        <p v-else>从下方导入照片与视频</p>
       </div>
-      <section v-for="year in timeline.years" :key="year.key" class="photo-home__year-group">
-        <h2 class="photo-home__year">
-          {{ year.label }} <small v-if="year.key !== 'unknown'">年</small>
-        </h2>
+      <section v-for="(year, index) in timeline.years" :key="year.key" class="photo-home__year-group">
+        <div class="photo-home__year-band">
+          <h2 class="photo-home__year">{{ year.label }}</h2>
+          <small v-if="index === 0" class="photo-home__order">按导入时间</small>
+          <button v-if="index === 0 && !selecting" type="button" class="photo-home__date-index"
+            aria-haspopup="dialog" @click="openSheet('dates')">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>时间索引
+          </button>
+        </div>
         <section v-for="month in year.months" :key="month.key" class="photo-home__month-group">
           <div class="photo-home__month">
             <h3 v-if="month.label">{{ month.label }}</h3>
@@ -427,13 +441,18 @@ onBeforeUnmount(() => {
               :key="file.id"
               v-observe-photo="file"
               class="photo-home__cell"
-              :class="{ 'photo-home__cell--selected': selectedIds.has(file.id), 'photo-home__cell--new': highlighted.has(file.id) }"
+              :class="{ 'photo-home__cell--selected': selectedIds.has(file.id) }"
               :data-photo-id="file.id"
             >
               <button
                 type="button"
                 class="photo-home__tile"
-                :aria-label="file.name + (fileTypeCategory(file.name) === 'video' ? '，视频' : '')"
+                :aria-label="[
+                  file.name,
+                  fileTypeCategory(file.name) === 'video' ? (durationLabel(file.id) ? `视频 ${durationLabel(file.id)}` : '视频') : '',
+                  file.favorite ? '已收藏' : '',
+                  highlighted.has(file.id) ? '新导入' : '',
+                ].filter(Boolean).join('，')"
                 :aria-pressed="selecting ? selectedIds.has(file.id) : undefined"
                 @click="clickPhoto(file, $event)"
                 @pointerdown="startPress($event, file.id)"
@@ -451,19 +470,11 @@ onBeforeUnmount(() => {
                 <span v-if="file.favorite && !selecting" class="photo-home__favorite" aria-label="已收藏">
                   <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/></svg>
                 </span>
+                <span v-if="selectedIds.has(file.id)" class="aperture-corners photo-home__corners" aria-hidden="true"></span>
+                <span v-if="highlighted.has(file.id) && !selecting" class="photo-home__new" aria-hidden="true">新</span>
                 <span v-if="selecting" class="photo-home__check" aria-hidden="true">
                   <svg v-if="selectedIds.has(file.id)" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>
                 </span>
-              </button>
-              <button
-                v-if="!selecting"
-                type="button"
-                class="photo-home__more"
-                :aria-label="`${file.name}的操作`"
-                aria-haspopup="dialog"
-                @click="openSheet('file', file)"
-              >
-                <span aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
               </button>
             </article>
           </div>
@@ -477,13 +488,25 @@ onBeforeUnmount(() => {
       >显示更多（还有 {{ timeline.total - timeline.items.length }} 项）</button>
     </div>
 
-    <div v-if="selecting" class="photo-home__selection" aria-label="批量操作">
-      <button type="button" :disabled="selectionBusy || !timeline.items.length" @click="allLoadedSelected ? emit('clear-selection') : emit('select-loaded', timeline.items)">
-        {{ allLoadedSelected ? "取消全选" : "全选当前已加载项" }}
-      </button>
-      <button type="button" :disabled="selectionBusy || !selectedCount" @click="emit('batch-move')">移动</button>
-      <button type="button" class="photo-home__danger" :disabled="selectionBusy || !selectedCount" @click="emit('batch-delete')">删除</button>
-    </div>
+    <ApertureTaskDock :active="active">
+      <template v-if="selecting">
+        <button type="button" :disabled="selectionBusy" @click="exitSelection">完成</button>
+        <button type="button" class="aperture-dock__primary" :disabled="selectionBusy || !selectedCount" @click="emit('batch-move')">移动</button>
+        <button type="button" :disabled="selectionBusy" aria-haspopup="dialog" @click="openSheet('selection')">更多</button>
+      </template>
+      <template v-else>
+        <button type="button" aria-haspopup="dialog" :aria-pressed="Boolean(filters.keyword)" @click="openSheet('search')">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>搜索
+        </button>
+        <button type="button" class="aperture-dock__primary" aria-haspopup="dialog"
+          :disabled="importDisabled || importing" @click="emit('import')">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>{{ importing ? "正在导入…" : "导入" }}
+        </button>
+        <button type="button" aria-haspopup="dialog" :aria-pressed="Boolean(filterSummary)" @click="openSheet('filter')">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16M9 4v4m6 2v4m-5 2v4"/></svg>筛选
+        </button>
+      </template>
+    </ApertureTaskDock>
 
     <dialog
       ref="dialog"
@@ -495,10 +518,23 @@ onBeforeUnmount(() => {
     >
       <div class="photo-home__sheet-inner">
         <div class="photo-home__sheet-head">
-          <h2 id="photo-home-sheet-title">{{ sheet === "filter" ? "筛选照片" : sheet === "folders" ? "文件夹" : selectedItem?.name }}</h2>
-          <button type="button" class="photo-home__quiet" autofocus @click="closeSheet">取消</button>
+          <h2 id="photo-home-sheet-title">{{ sheetTitle }}</h2>
+          <button type="button" class="photo-home__quiet" :autofocus="sheet !== 'search'" @click="closeSheet">取消</button>
         </div>
-        <template v-if="sheet === 'filter'">
+        <form v-if="sheet === 'search'" class="photo-home__search-form" @submit.prevent="applySearch(searchDraft)">
+          <label for="photo-home-keyword">照片或视频名称</label>
+          <input id="photo-home-keyword" ref="searchInput" v-model="searchDraft" type="search" enterkeyhint="search" autofocus>
+          <div class="photo-home__sheet-foot">
+            <button type="button" class="photo-home__quiet" @click="applySearch('')">清除搜索</button>
+            <button type="submit" class="photo-home__import">搜索</button>
+          </div>
+        </form>
+        <template v-else-if="sheet === 'dates'">
+          <button type="button" class="photo-home__sheet-row" :aria-pressed="!filters.monthKey" @click="selectMonth(null)">全部日期</button>
+          <button v-for="date in timeline.monthIndex" :key="date.key" type="button" class="photo-home__sheet-row"
+            :aria-pressed="filters.monthKey === date.key" @click="selectMonth(date.key)">{{ date.label }}</button>
+        </template>
+        <template v-else-if="sheet === 'filter'">
           <fieldset>
             <legend>媒体类型</legend>
             <div class="photo-home__choices">
@@ -515,10 +551,23 @@ onBeforeUnmount(() => {
               </label>
             </div>
           </fieldset>
+          <label class="photo-home__option">
+            <input v-model="draft.favoriteOnly" type="checkbox">仅显示已收藏
+          </label>
+          <label class="photo-home__folder-filter">
+            文件夹
+            <select v-model="draft.folderId">
+              <option :value="null">全部文件夹</option>
+              <option v-for="item in folders" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </select>
+          </label>
           <div class="photo-home__sheet-foot">
-            <button type="button" class="photo-home__quiet" @click="draft.kind = 'all'; draft.range = 'all'">重置</button>
+            <button type="button" class="photo-home__quiet" @click="draft = { ...DEFAULT_FILTER, keyword: filters.keyword }">重置</button>
             <button type="button" class="photo-home__import" @click="applyFilters">应用筛选</button>
           </div>
+          <button type="button" class="photo-home__sheet-row" @click="closeSheet(); openSheet('folders')">管理文件夹</button>
+          <button type="button" class="photo-home__sheet-row" :disabled="selectionBusy || !timeline.items.length" @click="choosePhotos">选择照片</button>
+          <button type="button" class="photo-home__sheet-row" @click="closeSheet(); emit('lock')">锁定保险库</button>
         </template>
         <template v-else-if="sheet === 'folders'">
           <button type="button" class="photo-home__sheet-row" :aria-pressed="!filters.folderId" @click="selectFolder(null)">全部文件夹</button>
@@ -528,6 +577,16 @@ onBeforeUnmount(() => {
             <button type="button" class="photo-home__danger" :aria-label="`删除文件夹 ${item.name}`" @click="folderAction('delete-folder', item)">删除</button>
           </div>
           <button type="button" class="photo-home__sheet-row" @click="folderAction('create-folder')">新建文件夹</button>
+        </template>
+        <template v-else-if="sheet === 'selection'">
+          <button type="button" class="photo-home__sheet-row" :disabled="selectionBusy || !timeline.items.length"
+            @click="closeSheet(); allLoadedSelected ? emit('clear-selection') : emit('select-loaded', timeline.items)">
+            {{ allLoadedSelected ? "取消全选" : "全选当前已加载项" }}
+          </button>
+          <button v-if="singleSelectedItem" type="button" class="photo-home__sheet-row"
+            @click="closeSheet(); openSheet('file', singleSelectedItem)">单项操作</button>
+          <button type="button" class="photo-home__sheet-row photo-home__danger"
+            :disabled="selectionBusy || !selectedCount" @click="deleteSelection">删除所选项目</button>
         </template>
         <template v-else-if="sheet === 'file' && selectedItem">
           <button

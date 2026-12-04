@@ -57,15 +57,19 @@ fn platform_info(app: tauri::AppHandle) -> Result<PlatformInfo, VaultError> {
 
 /// iOS 文件选择器以 `asCopy` 方式把所选文件复制进应用沙盒临时目录。
 ///
-/// 导入结束后清理这些副本，避免明文副本长期驻留。只删除位于自身沙盒临时目录
-/// 或 `Documents/Inbox` 内的路径，用户原始文件不会被触碰。桌面端不做任何删除。
+/// 导入结束后清理沙盒临时目录或 Inbox 中的副本。
+/// PHPicker 还会将副本直接写入 Library/Caches，那里只允许清理直接子文件。
 #[cfg(mobile)]
 fn cleanup_picked_copies(app: &tauri::AppHandle, paths: &[String]) {
     let mut roots = vec![std::env::temp_dir()];
     if let Ok(documents) = app.path().document_dir() {
         roots.push(documents.join("Inbox"));
     }
-    cleanup_copies_inside(paths, &roots);
+    #[cfg(target_os = "ios")]
+    let picker_cache = app.path().cache_dir().ok();
+    #[cfg(not(target_os = "ios"))]
+    let picker_cache: Option<PathBuf> = None;
+    cleanup_copies_inside(paths, &roots, picker_cache.as_deref());
 }
 
 /// 移动端导出结果：文件已解密写入应用沙盒，交给系统导出面板后需删除。
@@ -349,13 +353,41 @@ async fn restore_vault_archive(
     .map_err(|_| VaultError::internal())?
 }
 
-/// 移动端导入前清理：只删除位于沙盒根目录内的副本；用户原始文件不在这些目录下，不会被删除。
-#[cfg(mobile)]
-fn cleanup_copies_inside(paths: &[String], roots: &[PathBuf]) {
+/// Resolve both roots and candidates before enforcing sandbox containment.
+#[cfg(any(mobile, test))]
+fn cleanup_copies_inside(
+    paths: &[String],
+    roots: &[PathBuf],
+    picker_cache: Option<&std::path::Path>,
+) {
+    let roots: Vec<_> = roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    let picker_cache = picker_cache.and_then(|root| root.canonicalize().ok());
     for raw in paths {
-        let path = std::path::Path::new(raw);
-        if roots.iter().any(|root| path.starts_with(root)) {
-            let _ = std::fs::remove_file(path);
+        let path = if raw.starts_with("file://") {
+            file_store::normalize_input_path(raw)
+        } else {
+            PathBuf::from(raw)
+        };
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+        let Ok(resolved) = path.canonicalize() else {
+            continue;
+        };
+        if roots.iter().any(|root| resolved.starts_with(root))
+            || picker_cache
+                .as_deref()
+                .is_some_and(|root| resolved.parent() == Some(root))
+        {
+            let _ = std::fs::remove_file(resolved);
         }
     }
 }
@@ -516,6 +548,22 @@ async fn import_files(
     // 成功、失败与取消都清理选择器产生的沙盒副本；桌面端为空操作。
     cleanup_picked_copies(&cleanup_handle, &cleanup_paths);
     result.map_err(|_| VaultError::internal())?
+}
+
+/// A picker can return after its iOS workspace has been locked and unmounted.
+/// Dispose of its sandbox copies without attempting an import in a new session.
+#[tauri::command]
+async fn discard_mobile_import_copies(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+) -> Result<(), VaultError> {
+    #[cfg(target_os = "ios")]
+    tauri::async_runtime::spawn_blocking(move || cleanup_picked_copies(&app, &paths))
+        .await
+        .map_err(|_| VaultError::internal())?;
+    #[cfg(not(target_os = "ios"))]
+    let _ = (app, paths);
+    Ok(())
 }
 
 #[tauri::command]
@@ -944,6 +992,7 @@ pub fn run() {
             unlock_vault,
             lock_vault,
             import_files,
+            discard_mobile_import_copies,
             cancel_import,
             list_files,
             verify_files,
@@ -1011,32 +1060,55 @@ pub fn run() {
 }
 
 /// 移动端清理逻辑的单元测试：只允许删除沙盒根目录内的副本。
-#[cfg(all(test, mobile))]
+#[cfg(all(test, unix))]
 mod mobile_tests {
     use super::*;
 
     #[test]
     fn cleanup_removes_only_copies_inside_sandbox_roots() {
-        let base = std::env::temp_dir().join(format!("haven-cleanup-{}", std::process::id()));
+        let sandbox = tempfile::tempdir().expect("create test sandbox");
+        let base = sandbox.path();
         let root = base.join("sandbox-tmp");
         let other = base.join("user-originals");
+        let cache = base.join("caches");
+        let nested_cache = cache.join("haven");
         std::fs::create_dir_all(&root).expect("mkdir root");
         std::fs::create_dir_all(&other).expect("mkdir other");
+        std::fs::create_dir_all(&nested_cache).expect("mkdir cache");
 
-        let copy = root.join("picked.txt");
+        let copy = root.join("picked%20.txt");
+        let cached_copy = cache.join("picked photo.jpg");
+        let private_cache = nested_cache.join("persistent.bin");
         let original = other.join("original.txt");
         std::fs::write(&copy, b"copied plaintext").expect("write copy");
+        std::fs::write(&cached_copy, b"copied plaintext").expect("write cached copy");
+        std::fs::write(&private_cache, b"persistent").expect("write private cache");
         std::fs::write(&original, b"user file").expect("write original");
+        std::os::unix::fs::symlink(&other, root.join("link")).expect("symlink external directory");
+        std::os::unix::fs::symlink(&original, root.join("alias.txt")).expect("symlink file");
 
         let paths = vec![
             copy.to_string_lossy().into_owned(),
+            format!("file://{}/picked%20photo.jpg", cache.display()),
+            private_cache.to_string_lossy().into_owned(),
             original.to_string_lossy().into_owned(),
+            root.join("../user-originals/original.txt")
+                .to_string_lossy()
+                .into_owned(),
+            root.join("link/original.txt")
+                .to_string_lossy()
+                .into_owned(),
+            root.join("alias.txt").to_string_lossy().into_owned(),
         ];
-        cleanup_copies_inside(&paths, &[root.clone()]);
+        cleanup_copies_inside(&paths, std::slice::from_ref(&root), Some(&cache));
 
         assert!(!copy.exists(), "沙盒内的副本应被删除");
+        assert!(
+            !cached_copy.exists(),
+            "相册选择器缓存中的直接子文件应被删除"
+        );
+        assert!(private_cache.exists(), "应用缓存子目录必须保留");
         assert!(original.exists(), "沙盒外的用户文件不得删除");
-
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(root.join("alias.txt").is_symlink(), "符号链接必须保留");
     }
 }

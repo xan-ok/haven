@@ -128,6 +128,10 @@ export function importFiles(paths) {
   return vaultCommand("import_files", { paths });
 }
 
+export function discardMobileImportCopies(paths) {
+  return invoke("discard_mobile_import_copies", { paths });
+}
+
 export function cancelImport() {
   return vaultCommand("cancel_import");
 }
