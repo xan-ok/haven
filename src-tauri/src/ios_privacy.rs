@@ -31,10 +31,6 @@ impl CoverGate {
         self.generation.load(Ordering::SeqCst)
     }
 
-    fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
-    }
-
     fn can_dismiss(&self, generation: u64) -> bool {
         self.active.load(Ordering::SeqCst) && self.current() == generation
     }
@@ -60,7 +56,7 @@ pub fn generation() -> u64 {
 /// 系统选择器呈现时 App 仍在前台（inactive），不应锁定；但真正进入后台
 /// （按 Home、切换 App、锁屏）以及选择器期间主动切走，都必须立即锁定。
 #[cfg(any(target_os = "ios", test))]
-fn should_lock_on_background(in_modal: bool, app_state: isize) -> bool {
+pub(crate) fn should_lock_on_background(in_modal: bool, app_state: isize) -> bool {
     !in_modal || app_state == 2
 }
 
@@ -230,18 +226,19 @@ mod ui {
         unsafe { function(application, selector(b"applicationState\0")) }
     }
 
-    /// 执行一次真实后台锁定。回到前台后再执行则跳过，避免把刚恢复的会话锁掉。
-    /// 锁定由原生生命周期唯一决定，前端不再参与发起锁定。
+    /// 执行一次已经确认的真实后台锁定。
+    ///
+    /// 在事件发生的主线程上同步捕获会话解锁代际，再交给阻塞线程执行：
+    /// 快速回到前台不会改变代际，因此本次锁定仍会完成；只有用户已经重新
+    /// 解锁（代际变化）时，延迟任务才会跳过，避免旧任务锁掉新会话。
     fn lock_if_still_background() {
         let Some(app) = APP.get().cloned() else {
             return;
         };
         let state = app.state::<crate::session::AppState>().inner().clone();
+        let epoch = state.unlock_epoch();
         std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-            if GATE.is_active() {
-                return;
-            }
-            let _ = state.lock();
+            let _ = state.lock_if_unlock_epoch(epoch);
         }));
     }
 
