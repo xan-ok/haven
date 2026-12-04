@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Haven Aperture · Vault Entry 设计原型</title>
+<style>
+:root{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;color:#18262b;background:#e7eceb}
+*{box-sizing:border-box}
+body{margin:0;padding:clamp(8px,3vw,42px)}
+.board{max-width:1720px;margin:auto}
+.board-head{display:flex;flex-wrap:wrap;align-items:end;gap:12px;justify-content:space-between;margin-bottom:20px}
+.board-head h1{font-size:clamp(22px,3vw,36px);letter-spacing:-.04em;margin:0}
+.board-head p{margin:4px 0;color:#52646a;font-size:15px}
+.theme{min-height:44px;border:1px solid #8c9e9c;border-radius:8px;background:#f8faf9;padding:0 12px;color:inherit;font:inherit}
+.frames{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px}
+figure{margin:0;min-width:0}
+figcaption{margin:0 0 7px 3px;font-size:14px;font-weight:650}
+.phone{--base:#111b23;--warm:#27302f;--surface:#1a2833;--text:#edf3f4;--muted:#aabac3;--accent:#98dbc5;--on-accent:#142b26;--line:#334653;--boundary:#718694;--danger:#ffaaa6;--key:#dae2e6;--key-text:#15242c;--keyboard:#acb9bf;color:var(--text);background:var(--base);border:1px solid #334653;border-radius:22px;min-height:0;height:690px;display:flex;flex-direction:column;overflow:hidden;position:relative}
+.paper .phone{--base:#edf1f2;--warm:#f3ede2;--surface:#f8faf9;--text:#18262b;--muted:#52646a;--accent:#236b57;--on-accent:#fff;--line:#c9d5d7;--boundary:#788c91;--danger:#9c3533;--key:#fff;--key-text:#18262b;--keyboard:#d8dee0;border-color:#a5b4b6}
+.top{min-height:32px;padding:8px 20px 2px;display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:650;font-variant-numeric:tabular-nums}
+.signal{display:inline-flex;align-items:center;gap:4px}
+.signal svg{width:31px;height:14px}
+.head{min-height:44px;padding:0 20px;display:flex;align-items:center;justify-content:space-between}
+.brand{display:inline-flex;align-items:center;gap:9px;color:var(--text);font-size:20px;font-weight:670;letter-spacing:-.045em}
+.logo{color:var(--accent);width:24px;height:24px;flex:none}
+.appearance,.secondary{background:none;border:0;min-height:44px;padding:0;color:var(--muted);font:inherit}
+.appearance{padding-inline:8px;font-size:14px}
+.hero{margin:10px 20px 0;border-block-start:1px solid var(--line);padding-top:20px}
+.hero.welcome{display:grid;gap:19px;border:0;margin-top:14px;padding:22px;background:var(--warm);position:relative}
+.hero.welcome .brand{display:flex;flex-direction:column;align-items:flex-start;gap:11px;font-size:34px}
+.hero.welcome .logo{width:60px;height:60px}
+.hero h2{font-size:clamp(25px,7vw,32px);line-height:1.15;letter-spacing:-.035em;margin:0}
+.hero p{color:var(--muted);font-size:15px;line-height:1.5;margin:6px 0 0}
+.eyebrow{font-size:13px;color:var(--muted);display:block;margin-bottom:6px}
+.controls{padding:0 20px;margin-top:auto;display:grid;gap:8px}
+.controls label{color:var(--text);font-size:14px;font-weight:650}
+.field{display:flex;align-items:center;min-height:52px;border:1px solid var(--boundary);border-radius:9px;background:var(--surface);padding-left:13px;font-size:16px;color:var(--muted)}
+.field>span{flex:1;overflow-wrap:anywhere}.field .dots{letter-spacing:3px;color:var(--text)}
+.field .eye{flex:none;margin-left:auto;width:44px;min-height:44px;display:grid;place-items:center;font-size:17px;color:var(--muted)}
+.eye svg{width:21px;height:21px}
+.field.invalid{border-color:var(--danger);border-width:2px}
+.alert{font-size:14px;line-height:1.35;color:var(--danger);margin:0}
+.primary{display:grid;place-items:center;min-height:52px;border:0;border-radius:9px;padding-inline:8px;background:var(--accent);color:var(--on-accent);font-size:16px;font-weight:680;text-align:center}
+.primary.dim{color:var(--muted);background:var(--surface);border:1px solid var(--line)}
+.foot{padding:4px 20px 18px;font-size:12px;color:var(--muted);line-height:1.5;text-align:center}
+.welcome-note{padding:14px 20px 24px;text-align:left}
+.helper{text-align:center;line-height:1.3;font-size:13px}
+.home{height:4px;width:94px;margin:0 auto 8px;border-radius:8px;background:var(--text);opacity:.45;flex:none}
+.keyboard{padding:7px 5px 13px;background:var(--keyboard);color:var(--key-text);display:grid;gap:4px;border-radius:11px 11px 0 0;margin-top:10px}
+.keys{display:flex;justify-content:center;gap:4px}
+.keys span{min-width:0;flex:1;max-width:31px;padding:5px 0;border-radius:5px;background:var(--key);font-size:13px;text-align:center;line-height:1.15}
+.keys .wide{max-width:none;padding-inline:8px;flex:3}
+.compact .hero{margin-top:2px;padding-top:12px}.compact .controls{margin-top:20px}
+.compact .foot{margin-top:auto;padding:10px 20px}.compact .home{margin-top:auto}
+.busy .controls{margin-bottom:25px}.progress{display:inline-flex;align-items:center;gap:7px}.dot{width:8px;height:8px;background:currentColor;border-radius:8px}
+.success-tag{margin:10px 20px 0;color:var(--accent);font-weight:680}
+.photos{padding:10px 20px;display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:4px}
+.photos i{display:block;aspect-ratio:1;background:var(--surface);border:1px solid var(--line);border-radius:3px}
+.success .hero{margin-top:4px;padding-top:15px}.success .foot{margin-top:auto}
+@media(max-width:340px){.phone{border-radius:15px}.head,.top,.controls{padding-inline:16px}.hero,.hero.welcome{margin-inline:16px}}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute">
+<symbol id="mark" viewBox="0 0 24 24"><path d="M4 19V8a4 4 0 0 1 4-4h7M20 5v11a4 4 0 0 1-4 4H9M13 4l-2 5m2 6-2 5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="status" viewBox="0 0 32 14"><path d="M1 11V8m3 3V6m3 5V4m3 7V2m3 4q4-4 8 0m-6 2q2-2 4 0m-2 2v1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="23" y="4" width="8" height="6" rx="1.4" fill="currentColor"/></symbol>
+<symbol id="eye" viewBox="0 0 24 24"><path d="M2 12s3.7-6 10-6 10 6 10 6-3.7 6-10 6-10-6-10-6Z" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="2.4" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+</svg>
+<main class="board">
+<header class="board-head"><div><h1>Haven · Vault Entry</h1><p>Phase 3 构图原型 · 模拟内容与状态</p></div><button type="button" class="theme" aria-pressed="false">切换 Paper</button></header>
+<div class="frames">
+<figure><figcaption>欢迎 · 首次打开</figcaption><section class="phone">
+<div class="top">9:41 <span class="signal"><svg aria-hidden="true"><use href="#status"/></svg></span></div>
+<div class="head"><span></span><span class="appearance">外观</span></div>
+<div class="hero welcome"><div class="brand"><svg aria-hidden="true" class="logo"><use href="#mark"/></svg>Haven</div><div><h2>你的文件，只属于你。</h2><p>A Private World, Beautifully Ordered.</p></div></div>
+<div class="controls"><div class="primary">创建保险库</div></div>
+<div class="foot welcome-note">数据保存在本机，无需联网。</div><div class="home"></div>
+</section></figure>
+<figure><figcaption>解锁 · 键盘收起</figcaption><section class="phone">
+<div class="top">9:41 <span class="signal"><svg aria-hidden="true"><use href="#status"/></svg></span></div>
+<div class="head"><div class="brand"><svg aria-hidden="true" class="logo"><use href="#mark"/></svg>Haven</div><span class="appearance">外观</span></div>
+<div class="hero"><span class="eyebrow">已锁定</span><h2>我的保险库</h2><p>输入主密码以解锁。</p></div>
+<div class="controls"><label>主密码</label><div class="field"><span>输入主密码</span><span class="eye"><svg aria-hidden="true"><use href="#eye"/></svg></span></div><div class="primary dim">解锁</div><div class="secondary helper">从备份归档恢复</div></div>
+<div class="foot">Haven 不保存主密码，也无法找回或重置。</div><div class="home"></div>
+</section></figure>
+<figure><figcaption>重试 · 键盘展开</figcaption><section class="phone compact">
+<div class="top">9:41 <span class="signal"><svg aria-hidden="true"><use href="#status"/></svg></span></div>
+<div class="head"><div class="brand"><svg aria-hidden="true" class="logo"><use href="#mark"/></svg>Haven</div><span class="appearance">外观</span></div>
+<div class="hero"><span class="eyebrow">已锁定</span><h2>我的保险库</h2></div>
+<div class="controls"><label>主密码</label><div class="field invalid"><span>输入主密码</span><span class="eye"><svg aria-hidden="true"><use href="#eye"/></svg></span></div><p class="alert">密码不正确，或保险库数据已损坏。</p><div class="primary dim">解锁</div><div class="secondary helper">从备份归档恢复</div></div>
+<div class="foot">Haven 不保存主密码，也无法找回或重置。</div>
+<div class="keyboard" aria-hidden="true"><div class="keys"><span>q</span><span>w</span><span>e</span><span>r</span><span>t</span><span>y</span><span>u</span><span>i</span><span>o</span><span>p</span></div><div class="keys"><span>a</span><span>s</span><span>d</span><span>f</span><span>g</span><span>h</span><span>j</span><span>k</span><span>l</span></div><div class="keys"><span>⇧</span><span>z</span><span>x</span><span>c</span><span>v</span><span>b</span><span>n</span><span>m</span><span>⌫</span></div><div class="keys"><span>123</span><span class="wide">空格</span><span>↵</span></div></div>
+<div class="home"></div>
+</section></figure>
+<figure><figcaption>提交 · 等待真实结果</figcaption><section class="phone busy">
+<div class="top">9:41 <span class="signal"><svg aria-hidden="true"><use href="#status"/></svg></span></div>
+<div class="head"><div class="brand"><svg aria-hidden="true" class="logo"><use href="#mark"/></svg>Haven</div></div>
+<div class="hero"><span class="eyebrow">已锁定</span><h2>我的保险库</h2></div>
+<div class="controls"><label>主密码</label><div class="field"><span class="dots">••••••••••••</span></div><div class="primary dim"><span class="progress"><span class="dot"></span>正在解锁…</span></div></div>
+<div class="home"></div>
+</section></figure>
+<figure><figcaption>解锁成功 · 已进入照片</figcaption><section class="phone success">
+<div class="top">9:41 <span class="signal"><svg aria-hidden="true"><use href="#status"/></svg></span></div>
+<div class="hero"><h2>照片</h2><p>按导入时间</p></div>
+<div class="success-tag">✓ 已解锁</div>
+<div class="photos" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+<div class="foot">照片　　文件　　设置</div><div class="home"></div>
+</section></figure>
+</div>
+</main>
+<script>
+const theme = document.querySelector(".theme");
+theme.addEventListener("click", () => {
+  const paper = document.body.classList.toggle("paper");
+  theme.setAttribute("aria-pressed", String(paper));
+  theme.textContent = paper ? "切换 Ink" : "切换 Paper";
+});
+</script>
+</body>
+</html>
