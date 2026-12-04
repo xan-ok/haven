@@ -255,7 +255,12 @@ mod ui {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(200));
                     }
-                    Err(_) => return, // 硬错误放弃
+                    Err(_) => {
+                        // 硬错误（如 VAULT_UNAVAILABLE、状态文件损坏、退出期间等）：
+                        // 也必须保留 pending，恢复前台时继续尝试。
+                        state.mark_pending_lock(epoch);
+                        return;
+                    }
                 }
             }
         }));

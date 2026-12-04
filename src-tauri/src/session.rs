@@ -1570,6 +1570,52 @@ mod tests {
         assert_eq!(state.pending_lock_epoch(), 0);
     }
 
+    // ---------- 硬错误分支（本轮新增：Err(_) 也 mark_pending_lock） ----------
+
+    #[test]
+    fn hard_error_preserves_pending_and_resume_locks_successfully_later() {
+        // 模拟后台任务遇到硬错误（VAULT_UNAVAILABLE、状态损坏等）。
+        // 此时任务已在 ios_privacy.rs 里 mark_pending_lock(epoch) 再 return。
+        let (_temp, state) = lifecycle_state();
+        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+
+        // 模拟硬错误分支留下的 pending（同 lock_if_still_background Err(_) 的行为）。
+        state.mark_pending_lock(epoch);
+        assert_eq!(
+            state.pending_lock_epoch(),
+            epoch,
+            "硬错误后 pending 必须保留"
+        );
+        assert_eq!(state.status().state, "unlocked", "保险库仍解锁");
+
+        // 恢复前台，lock_if_unlock_epoch 这次成功（会话状态仍有效）。
+        assert!(
+            state
+                .lock_if_unlock_epoch_with_timeout(epoch, Duration::from_secs(2))
+                .expect("resume 重试必须成功")
+                .is_some()
+        );
+        assert_eq!(state.status().state, "locked", "pending 被消费，会话锁定");
+        assert_eq!(state.pending_lock_epoch(), 0, "成功后 pending 被条件清除");
+    }
+
+    #[test]
+    fn stale_pending_from_hard_error_is_cleared_on_new_unlock() {
+        // 硬错误留下 pending → 用户重新解锁（会话代际被推进） →
+        // 旧 pending 被 note_unlocked 清掉，不会锁掉新会话。
+        let (_temp, state) = lifecycle_state();
+        let epoch = background_lock_epoch(&state, false, 2).expect("bg");
+        state.mark_pending_lock(epoch);
+
+        simulate_unlock(&state); // note_unlocked 自动清 pending
+        assert_eq!(state.pending_lock_epoch(), 0);
+        assert_eq!(state.status().state, "unlocked");
+
+        // 旧后台任务再来：代际已变 → 跳过。
+        assert!(state.lock_if_unlock_epoch(epoch).expect("stale").is_none());
+        assert_eq!(state.status().state, "unlocked");
+    }
+
     // note_unlocked 前移后，选择器场景的原有测试继续通过。
     // （已在上一轮 added 的 6 个测试中覆盖，此处不再重复。）
 
