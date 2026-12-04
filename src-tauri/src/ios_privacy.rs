@@ -229,8 +229,11 @@ mod ui {
     /// 执行一次已经确认的真实后台锁定。
     ///
     /// 在事件发生的主线程上同步捕获会话解锁代际，再交给阻塞线程执行：
-    /// 快速回到前台不会改变代际，因此本次锁定仍会完成；只有用户已经重新
-    /// 解锁（代际变化）时，延迟任务才会跳过，避免旧任务锁掉新会话。
+    /// - 代际不匹配 → 新的解锁操作已取代旧会话，跳过。
+    /// - LOCK_BUSY → 有限重试（最多 5 次 × 200ms）。
+    /// - 超过重试上限 → 保留待锁定会话代际，恢复前台时清理。
+    ///
+    /// 无论哪种结果，都不会把用户新解锁的会话锁掉。
     fn lock_if_still_background() {
         let Some(app) = APP.get().cloned() else {
             return;
@@ -238,7 +241,23 @@ mod ui {
         let state = app.state::<crate::session::AppState>().inner().clone();
         let epoch = state.unlock_epoch();
         std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-            let _ = state.lock_if_unlock_epoch(epoch);
+            const MAX_ATTEMPTS: u32 = 5;
+            let mut attempt = 0;
+            loop {
+                match state.lock_if_unlock_epoch(epoch) {
+                    Ok(Some(_)) => return, // 锁定成功
+                    Ok(None) => return,    // 代际已变，放弃
+                    Err(ref e) if e.code == "LOCK_BUSY" => {
+                        attempt += 1;
+                        if attempt >= MAX_ATTEMPTS {
+                            state.mark_pending_lock(epoch);
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    Err(_) => return, // 硬错误放弃
+                }
+            }
         }));
     }
 
@@ -256,7 +275,30 @@ mod ui {
     }
 
     fn resume_native() {
-        // 只负责恢复遮罩门控并通知前端刷新状态；是否锁定已由原生决定。
+        let Some(app) = APP.get().cloned() else {
+            return;
+        };
+        let state = app.state::<crate::session::AppState>().inner().clone();
+
+        let pending_epoch = state.take_pending_lock_epoch();
+        if pending_epoch != 0 {
+            // 有待锁定：在后台线程完成锁定（含代际检查），成功后再推进遮罩门控。
+            // 主线程到此立即返回，UIKit 遮罩继续保护直到锁定完成。
+            std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                let _ = state.lock_if_unlock_epoch(pending_epoch);
+                // 无论锁定成功、代际已变（用户重新解锁）还是硬错误，
+                // 都推进遮罩门控让前端刷新状态；手动移除由 dismiss_if_current 负责。
+                if !GATE.resume() {
+                    return;
+                }
+                if let Some(app) = APP.get() {
+                    let _ = app.emit("haven://mobile-resumed", GATE.current());
+                }
+            }));
+            return;
+        }
+
+        // 无待锁定：正常推进遮罩门控并通知前端。
         if !GATE.resume() {
             return;
         }
