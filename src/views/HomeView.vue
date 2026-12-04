@@ -60,7 +60,7 @@ async function selectIosTab(tab) {
   if (!target) return;
   iosTab.value = target.tab;
   await nextTick();
-  if (showTabs.value && iosTab.value === target.tab && contentView.value) {
+  if (target.tab !== "photos" && showTabs.value && iosTab.value === target.tab && contentView.value) {
     contentView.value.scrollTop = target.offset;
   }
 }
@@ -427,6 +427,7 @@ onBeforeUnmount(() => {
       @appearance="themeCenterOpen = true"
       @opened="handleRestoredOpened"
       @immersive="immersive = $event"
+      @search="selectIosTab('search')"
     />
 
     <section

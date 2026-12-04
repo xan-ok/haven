@@ -146,6 +146,26 @@ test("releaseAll 撤销全部 URL、清空队列并阻止晚到结果回填", as
   assert.deepEqual(calls, ["1", "2"], "清空队列后不应发起第三个请求");
 });
 
+test("同一文件滚出后重新请求时，首次任务无法写入新请求", async () => {
+  const first = deferred();
+  const second = deferred();
+  const loads = { "1": first.promise };
+  const { controller, created } = setup({ loads });
+  const file = { id: "1", name: "photo.png" };
+  controller.request(file);
+  controller.release(file.id);
+  loads[file.id] = second.promise;
+  controller.request(file);
+  first.resolve(new Uint8Array([1]));
+  await tick();
+  assert.equal(created.length, 0);
+  assert.equal(controller.getState()[file.id].status, "loading");
+  second.resolve(new Uint8Array([2]));
+  await tick();
+  assert.equal(controller.getState()[file.id].status, "ready");
+  assert.deepEqual([...new Uint8Array(await created[0].arrayBuffer())], [2]);
+});
+
 test("dispose 后不再发起加载或通知", async () => {
   const { controller, states, calls } = setup();
 

@@ -36,9 +36,10 @@ export function createThumbnailController({
     // loading / ready / failed 都视为已有结果，避免重复请求。
     if (state[file.id]) return;
 
-    set(file.id, { status: "loading", url: null });
+    const pending = { status: "loading", url: null };
+    set(file.id, pending);
     publish();
-    queue.push({ id: file.id, generation });
+    queue.push({ id: file.id, generation, pending });
     pump();
   }
 
@@ -62,8 +63,7 @@ export function createThumbnailController({
 
   function isCurrent(job) {
     if (disposed || job.generation !== generation) return false;
-    const entry = state[job.id];
-    return Boolean(entry && entry.status === "loading");
+    return state[job.id] === job.pending;
   }
 
   function pump() {
@@ -77,6 +77,8 @@ export function createThumbnailController({
 
   /** 删除单个文件的缩略图；后续晚到的结果会被丢弃。 */
   function release(id) {
+    const queued = queue.findIndex((job) => job.id === id);
+    if (queued >= 0) queue.splice(queued, 1);
     const url = urls.get(id);
     if (url) {
       revokeObjectUrl?.(url);

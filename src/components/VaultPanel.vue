@@ -4,6 +4,7 @@ import { NButton, NCheckbox, NInput, NSelect, useMessage } from "naive-ui";
 import FileDetailsDialog from "./FileDetailsDialog.vue";
 import PdfPreview from "./PdfPreview.vue";
 import VideoPreview from "./VideoPreview.vue";
+import PhotoHome from "../ios/PhotoHome.vue";
 import { fileTypeCategory, fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
 import { IOS_TABS } from "../lib/iosWorkspace.js";
 import { createFileDetails } from "../lib/fileDetails.js";
@@ -87,7 +88,7 @@ const props = defineProps({
   vaultPath: { type: String, default: "" },
   iosTab: { type: String, default: "" },
 });
-const emit = defineEmits(["lock", "disconnected", "appearance", "opened", "immersive"]);
+const emit = defineEmits(["lock", "disconnected", "appearance", "opened", "immersive", "search"]);
 
 const PAGE_SIZE = 60;
 const TYPE_OPTIONS = [
@@ -96,10 +97,6 @@ const TYPE_OPTIONS = [
   { label: "PDF", value: "pdf" },
   { label: "视频", value: "video" },
   { label: "其他", value: "other" },
-];
-const MEDIA_TYPE_OPTIONS = [
-  { label: "照片和视频", value: FILE_TYPE_ALL },
-  ...TYPE_OPTIONS.filter(({ value }) => value === "image" || value === "video"),
 ];
 const SORT_OPTIONS = [
   { label: "导入时间：新到旧", value: "importedAt:desc" },
@@ -214,7 +211,8 @@ const openingRestored = ref(false);
 const restoreDialog = ref({ ...IDLE_RESTORE_DIALOG });
 
 const iosSettings = computed(() => props.iosTab === "settings");
-const compactIosFilters = computed(() => props.iosTab === "photos" || props.iosTab === "files");
+const iosPhotos = computed(() => props.iosTab === "photos");
+const compactIosFilters = computed(() => props.iosTab === "files");
 const iosFiltersOpen = ref(false);
 const iosFiltersActive = computed(() => {
   const query = browseState.value.query;
@@ -259,6 +257,13 @@ const iosBrowsePreferences = new Map();
 let iosBrowseTab = "";
 
 const files = computed(() => listState.value.items);
+const photoFiles = computed(() => filesInBrowseScope(files.value, "photos"));
+const videoDurations = ref(new Map());
+const photoSelectionBusy = computed(() =>
+  batchState.value.busy || batchExportState.value.status === "running" ||
+  deleteState.value.busy || renameState.value.busy || moveState.value.busy ||
+  folderDialog.value.busy
+);
 const sortValue = computed(
   () => `${browseState.value.query.sortKey}:${browseState.value.query.sortDirection}`
 );
@@ -286,7 +291,7 @@ const browser = createFileBrowser({
     if (!alive) return;
     browseState.value = next;
     // 搜索、筛选、排序或刷新后，隐藏条目的选择立即失效。
-    selection.reconcile(next.visible.map((file) => file.id));
+    if (!iosPhotos.value) selection.reconcile(next.visible.map((file) => file.id));
   },
 });
 
@@ -314,10 +319,8 @@ watch(
       });
     }
     selection.clear();
-    if (tab === "settings") {
-      thumbnails.releaseAll();
-      return;
-    }
+    thumbnails.releaseAll();
+    if (tab === "settings") return;
     iosBrowseTab = tab;
     const preferences = iosBrowsePreferences.get(tab);
     browser.setQuery(preferences?.query ?? DEFAULT_QUERY);
@@ -349,6 +352,12 @@ const listStore = createFileListStore({
     if (next.items !== lastItems) {
       lastItems = next.items;
       browser.setFiles(filesInBrowseScope(next.items, iosBrowseTab));
+      if (videoDurations.value.size > 0) {
+        const ids = new Set(next.items.filter(({ name }) => isVideoName(name)).map(({ id }) => id));
+        for (const id of videoDurations.value.keys()) {
+          if (!ids.has(id)) videoDurations.value.delete(id);
+        }
+      }
       // 列表刷新后，详情目标已不存在则自动关闭，存在则同步为最新元数据。
       details.sync(next.items);
     }
@@ -459,7 +468,7 @@ function isImageFile(file) {
 }
 
 function loadVisibleThumbnails() {
-  if (viewMode.value !== "grid" || iosSettings.value) return;
+  if (viewMode.value !== "grid" || iosSettings.value || iosPhotos.value) return;
   for (const file of browseState.value.visible) thumbnails.request(file);
 }
 
@@ -942,6 +951,23 @@ function handleToggleSelect(file, checked) {
   selection.toggle(file.id, checked === true);
 }
 
+function reconcilePhotoSelection(ids) {
+  if (iosPhotos.value) selection.reconcile(ids);
+}
+
+function selectLoadedPhotos(items) {
+  if (iosPhotos.value && !photoSelectionBusy.value) {
+    selection.selectAll(items.map(({ id }) => id));
+  }
+}
+
+function rememberVideoDuration({ url, seconds }) {
+  const current = videoState.value;
+  if (!props.iosTab || current.status !== "ready" || current.url !== url ||
+      !Number.isFinite(seconds) || seconds <= 0) return;
+  videoDurations.value.set(current.id, seconds);
+}
+
 function handleToggleSelectAll() {
   if (allVisibleSelected.value) {
     selection.clear();
@@ -1183,7 +1209,7 @@ async function confirmRename() {
   listStore.replace(updated);
   // 名称可能改变扩展名，重新判断是否需要缩略图。
   thumbnails.release(updated.id);
-  if (viewMode.value === "grid" && isImageFile(updated)) thumbnails.request(updated);
+  if (!iosPhotos.value && viewMode.value === "grid" && isImageFile(updated)) thumbnails.request(updated);
   if (previewState.value.id === updated.id) preview.close();
   if (videoState.value.id === updated.id) videoPreview.close();
   if (pdfState.value.id === updated.id) pdfPreview.close();
@@ -1703,6 +1729,7 @@ function resetTransientUi() {
   moveState.value = { ...IDLE_MOVE_STATE };
   dragDrop.leave();
   thumbnails.releaseAll();
+  videoDurations.value.clear();
   closeDetails();
   closeAllPreviews();
 }
@@ -1809,6 +1836,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   alive = false;
+  videoDurations.value.clear();
   answerBackupVerification(false);
   iosBrowsePreferences.clear();
   deletion.dispose();
@@ -1840,7 +1868,7 @@ onBeforeUnmount(() => {
     :class="{ 'haven-vault--ios': iosTab }"
     aria-labelledby="vault-title"
   >
-    <div class="haven-vault__head">
+    <div v-if="!iosPhotos" class="haven-vault__head">
       <h1
         id="vault-title"
         class="haven-section-title"
@@ -1864,17 +1892,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="iosTab && !iosSettings" class="haven-ios-workspace-actions">
-      <n-button
-        v-if="iosTab === 'photos'"
-        type="primary"
-        :loading="importing"
-        :disabled="importing || backupInFlight"
-        @click="handleImportFromPhotos"
-      >
-        从相册导入
-      </n-button>
-      <n-button v-else-if="iosTab === 'files'" type="primary" :loading="importing" :disabled="backupInFlight" @click="handleImport">
+    <div v-if="iosTab === 'files'" class="haven-ios-workspace-actions">
+      <n-button type="primary" :loading="importing" :disabled="backupInFlight" @click="handleImport">
         导入文件
       </n-button>
       <n-button
@@ -2085,7 +2104,43 @@ onBeforeUnmount(() => {
       </ul>
     </div>
 
-    <template v-if="!iosSettings">
+    <PhotoHome
+      v-if="iosTab"
+      v-show="iosPhotos"
+      :files="photoFiles"
+      :folders="folders"
+      :active="iosPhotos"
+      :loading="listState.loading"
+      :error="listState.error?.code !== 'NOT_UNLOCKED' ? listState.error?.message : undefined"
+      :importing="importing"
+      :import-disabled="backupInFlight"
+      :durations="videoDurations"
+      :selected-ids="selectionState.idSet"
+      :selection-busy="photoSelectionBusy"
+      :highlighted="highlighted"
+      @active-ids="reconcilePhotoSelection"
+      @import="handleImportFromPhotos"
+      @search="emit('search')"
+      @lock="handleLock"
+      @retry="refresh()"
+      @open="handleFileClick"
+      @select="handleToggleSelect"
+      @select-loaded="selectLoadedPhotos"
+      @clear-selection="selection.clear()"
+      @batch-move="requestBatchMove"
+      @batch-delete="requestBatchDelete"
+      @favorite="handleToggleFavorite"
+      @details="handleDetailsClick"
+      @rename="requestRename"
+      @move="requestMove"
+      @export="handleExport"
+      @delete="requestDelete"
+      @create-folder="openCreateFolder"
+      @rename-folder="openRenameFolder"
+      @delete-folder="handleDeleteFolder"
+    />
+
+    <template v-if="!iosSettings && !iosPhotos">
     <div v-if="listState.loading && files.length === 0" class="haven-empty" role="status">
       <p class="haven-empty__title">正在读取保险库…</p>
     </div>
@@ -2104,8 +2159,7 @@ onBeforeUnmount(() => {
     <div v-else-if="files.length === 0 && !(iosTab === 'files' && folders.length > 0)" class="haven-empty">
       <p class="haven-empty__title">保险库里还没有文件</p>
       <p class="haven-empty__text">
-        <template v-if="iosTab === 'photos'">使用「从相册导入」添加照片或视频。</template>
-        <template v-else-if="iosTab === 'search'">导入文件后，即可按文件名查找。</template>
+        <template v-if="iosTab === 'search'">导入文件后，即可按文件名查找。</template>
         <template v-else>点击「导入文件」选择文件<template v-if="!mobile">，或用「导入文件夹」递归导入其中的普通文件</template>。</template>
         <br />
         原文件会保留在原来的位置，不会被自动删除。
@@ -2236,7 +2290,7 @@ onBeforeUnmount(() => {
           <n-select
             class="haven-toolbar__select"
             :value="browseState.query.type"
-            :options="iosTab === 'photos' ? MEDIA_TYPE_OPTIONS : TYPE_OPTIONS"
+            :options="TYPE_OPTIONS"
             aria-label="文件类型"
             @update:value="handleTypeChange"
           />
@@ -2340,7 +2394,6 @@ onBeforeUnmount(() => {
         <p class="haven-empty__title">
           <template v-if="trimmedKeyword">没有找到包含「{{ trimmedKeyword }}」的文件</template>
           <template v-else-if="activeFolder">文件夹「{{ activeFolder.name }}」中还没有文件</template>
-          <template v-else-if="iosTab === 'photos'">这里还没有照片或视频</template>
           <template v-else>当前分类下还没有文件</template>
         </p>
         <p class="haven-empty__text">可以清除搜索和筛选条件，查看全部文件。</p>
@@ -2773,8 +2826,11 @@ onBeforeUnmount(() => {
             </p>
             <VideoPreview
               v-else-if="videoState.status === 'ready'"
+              :key="iosTab ? videoState.url : undefined"
               :url="videoState.url"
               :name="videoState.name"
+              :track-duration="Boolean(iosTab)"
+              @played-duration="rememberVideoDuration"
             />
           </div>
           <p class="haven-preview__foot">
