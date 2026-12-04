@@ -97,7 +97,9 @@ async function submit() {
     <p class="haven-eyebrow">创建保险库</p>
     <h1 id="create-title" class="haven-section-title">给抽屉上一把锁</h1>
     <p class="haven-lead">
-      Haven 会在你选择的位置创建「我的保险库」。主密码只用于加密，不会被保存。
+      {{ mobile
+        ? "保险库存放在此设备上。主密码用于保护保险库，不会被保存。"
+        : "Haven 会在你选择的位置创建「我的保险库」。主密码只用于加密，不会被保存。" }}
     </p>
 
     <div class="haven-field">
@@ -126,7 +128,7 @@ async function submit() {
         size="large"
         placeholder="至少 12 个字符"
         :disabled="submitting"
-        :input-props="{ autocomplete: 'new-password', spellcheck: 'false' }"
+        :input-props="{ autocomplete: 'new-password', spellcheck: 'false', ...(mobile ? { 'aria-label': '主密码' } : {}) }"
       />
       <div class="haven-strength">
         <div class="haven-strength__track">
@@ -151,7 +153,7 @@ async function submit() {
         size="large"
         placeholder="再输入一次"
         :disabled="submitting"
-        :input-props="{ autocomplete: 'new-password', spellcheck: 'false' }"
+        :input-props="{ autocomplete: 'new-password', spellcheck: 'false', ...(mobile ? { 'aria-label': '确认主密码' } : {}) }"
       />
       <p v-if="showMismatch" class="haven-help" style="color: var(--haven-danger)">
         两次输入的密码不一致。

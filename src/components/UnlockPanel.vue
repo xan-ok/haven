@@ -272,7 +272,7 @@ onBeforeUnmount(() => {
         size="large"
         placeholder="输入主密码"
         :disabled="submitting"
-        :input-props="{ autocomplete: 'current-password', spellcheck: 'false' }"
+        :input-props="{ autocomplete: 'current-password', spellcheck: 'false', ...(mobile ? { 'aria-label': '主密码' } : {}) }"
         @keyup.enter="submit"
       />
     </div>

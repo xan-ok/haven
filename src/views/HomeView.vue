@@ -1,10 +1,16 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { NButton, useMessage } from "naive-ui";
 import CreateVaultPanel from "../components/CreateVaultPanel.vue";
 import UnlockPanel from "../components/UnlockPanel.vue";
 import VaultPanel from "../components/VaultPanel.vue";
 import ThemeCenter from "../theme/ThemeCenter.vue";
+import IosTabBar from "../ios/IosTabBar.vue";
+import {
+  createIosNavigation,
+  isRecoverySurfaceReady,
+  showIosNavigation,
+} from "../lib/iosWorkspace.js";
 import {
   chooseDirectory,
   dismissMobilePrivacyCover,
@@ -29,6 +35,7 @@ const UNAVAILABLE_CODES = new Set([
 const ACTIVITY_EVENTS = ["mousedown", "mousemove", "keydown", "wheel", "touchstart"];
 
 const message = useMessage();
+const props = defineProps({ ios: Boolean });
 
 const view = ref("loading");
 const status = ref(null);
@@ -37,8 +44,34 @@ const opening = ref(false);
 const themeCenterOpen = ref(false);
 const mobile = ref(false);
 const recoveryView = ref(null);
+const contentView = ref(null);
+const navigation = createIosNavigation();
+const iosTab = ref(navigation.reset());
+const immersive = ref(false);
 // 移动端进入后台时立即锁定并盖上遮罩，避免任务切换预览暴露保险库内容。
 const privacyCover = ref(false);
+const showTabs = computed(() =>
+  props.ios && showIosNavigation(view.value, privacyCover.value, immersive.value || themeCenterOpen.value),
+);
+
+async function selectIosTab(tab) {
+  if (!showTabs.value) return;
+  const target = navigation.select(tab, contentView.value?.scrollTop ?? 0);
+  if (!target) return;
+  iosTab.value = target.tab;
+  await nextTick();
+  if (showTabs.value && iosTab.value === target.tab && contentView.value) {
+    contentView.value.scrollTop = target.offset;
+  }
+}
+
+watch(view, (next, previous) => {
+  if (!props.ios || next === previous) return;
+  if (previous === "unlocked") themeCenterOpen.value = false;
+  iosTab.value = navigation.reset();
+  immersive.value = false;
+  if (contentView.value) contentView.value.scrollTop = 0;
+}, { flush: "sync" });
 
 const vaultName = computed(() => status.value?.vaultName || "我的保险库");
 const vaultPath = computed(() => status.value?.vaultPath || "");
@@ -48,6 +81,7 @@ let lastActivity = Date.now();
 let lifecycleGeneration = 0;
 let unlistenMobileResume = null;
 let resumeRetryTimer = null;
+let disposed = false;
 // getRandomValues is available on WebKit's custom app scheme.
 const privacyPageId = isTauri()
   ? Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) =>
@@ -113,6 +147,7 @@ function scheduleMobileForegroundRetry(generation, retries) {
 
 /** 前台恢复：以原生生命周期决定的状态刷新界面，再校验代际并移除原生遮罩。 */
 async function handleMobileForeground(nativeEvent = false, retries = 3) {
+  if (disposed) return;
   // 原生事件本身就是移动平台证据，不受平台信息探测失败影响。
   if (nativeEvent) mobile.value = true;
   if (!mobile.value || !isTauri()) return;
@@ -142,13 +177,9 @@ async function handleMobileForeground(nativeEvent = false, retries = 3) {
     // An active iOS Scene can still report a hidden document behind its native cover.
     // A committed DOM and layout are actionable here even if WebKit suspends rAF.
     // Native checks the ticket/Scene/Session again before revealing the web cover.
-    const surface = recoveryView.value;
     if (
       generation !== lifecycleGeneration ||
-      !surface?.isConnected ||
-      surface.dataset.vaultView !== renderedView ||
-      (renderedView === "locked" &&
-        !surface.querySelector("#unlock-title")?.getClientRects().length)
+      !isRecoverySurfaceReady(recoveryView.value, renderedView)
     ) {
       return;
     }
@@ -269,16 +300,25 @@ onMounted(async () => {
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("focus", handleForegroundFocus);
   // 移动端无法选择外部目录，隐藏「打开已有保险库 / 重新选择位置」。
-  mobile.value = mobile.value || Boolean((await getPlatformInfo()).mobile);
+  const platformInfo = await getPlatformInfo();
+  if (disposed) return;
+  mobile.value = mobile.value || Boolean(platformInfo.mobile);
   await refreshStatus();
-  unlistenMobileResume = await onMobileResumed(() => {
+  if (disposed) return;
+  const stop = await onMobileResumed(() => {
     void handleMobileForeground(true);
   });
+  if (disposed) {
+    stop();
+    return;
+  }
+  unlistenMobileResume = stop;
   // 初始化期间若已经完成前后台切换，也通过当前代际做一次恢复补偿。
   if (mobile.value) await handleMobileForeground();
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   lifecycleGeneration += 1;
   ACTIVITY_EVENTS.forEach((name) => window.removeEventListener(name, onActivity));
   document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -330,7 +370,7 @@ onBeforeUnmount(() => {
       外观
     </button>
 
-    <div class="haven-screen__content">
+    <div ref="contentView" class="haven-screen__content">
     <section v-if="view === 'loading'" class="haven-card">
       <p class="haven-quiet">正在检查保险库…</p>
     </section>
@@ -381,10 +421,12 @@ onBeforeUnmount(() => {
       v-else-if="view === 'unlocked'"
       :vault-name="vaultName"
       :vault-path="vaultPath"
+      :ios-tab="ios ? iosTab : ''"
       @lock="handleLock"
       @disconnected="handleDisconnected"
       @appearance="themeCenterOpen = true"
       @opened="handleRestoredOpened"
+      @immersive="immersive = $event"
     />
 
     <section
@@ -470,6 +512,7 @@ onBeforeUnmount(() => {
     </footer>
     </div>
 
+    <IosTabBar v-if="showTabs" :active="iosTab" @select="selectIosTab" />
     <ThemeCenter v-model:show="themeCenterOpen" />
   </main>
 </template>

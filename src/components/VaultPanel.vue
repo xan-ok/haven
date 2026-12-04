@@ -4,7 +4,8 @@ import { NButton, NCheckbox, NInput, NSelect, useMessage } from "naive-ui";
 import FileDetailsDialog from "./FileDetailsDialog.vue";
 import PdfPreview from "./PdfPreview.vue";
 import VideoPreview from "./VideoPreview.vue";
-import { fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
+import { fileTypeCategory, fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
+import { IOS_TABS } from "../lib/iosWorkspace.js";
 import { createFileDetails } from "../lib/fileDetails.js";
 import {
   DEFAULT_QUERY,
@@ -79,11 +80,12 @@ import {
   verifyFiles,
 } from "../lib/vaultClient.js";
 
-defineProps({
+const props = defineProps({
   vaultName: { type: String, default: "我的保险库" },
   vaultPath: { type: String, default: "" },
+  iosTab: { type: String, default: "" },
 });
-const emit = defineEmits(["lock", "disconnected", "appearance", "opened"]);
+const emit = defineEmits(["lock", "disconnected", "appearance", "opened", "immersive"]);
 
 const PAGE_SIZE = 60;
 const TYPE_OPTIONS = [
@@ -92,6 +94,10 @@ const TYPE_OPTIONS = [
   { label: "PDF", value: "pdf" },
   { label: "视频", value: "video" },
   { label: "其他", value: "other" },
+];
+const MEDIA_TYPE_OPTIONS = [
+  { label: "照片和视频", value: FILE_TYPE_ALL },
+  ...TYPE_OPTIONS.filter(({ value }) => value === "image" || value === "video"),
 ];
 const SORT_OPTIONS = [
   { label: "导入时间：新到旧", value: "importedAt:desc" },
@@ -139,7 +145,7 @@ const browseState = ref({
   isFiltering: false,
 });
 const importing = ref(false);
-const mobile = ref(false);
+const mobile = ref(Boolean(props.iosTab));
 const dropState = ref({ active: false, count: 0 });
 const viewMode = ref("list");
 const thumbnailState = ref({});
@@ -199,6 +205,30 @@ const restoreResult = ref(null);
 const openingRestored = ref(false);
 const restoreDialog = ref({ ...IDLE_RESTORE_DIALOG });
 
+const iosSettings = computed(() => props.iosTab === "settings");
+const iosTitle = computed(() => IOS_TABS.find(({ id }) => id === props.iosTab)?.label);
+const iosImmersive = computed(
+  () =>
+    previewState.value.status !== "idle" ||
+    pdfState.value.status !== "idle" ||
+    videoState.value.status !== "idle" ||
+    restoreDialog.value.open ||
+    folderDialog.value.open ||
+    moveState.value.open ||
+    batchState.value.open ||
+    Boolean(detailsState.value || deleteState.value.target || renameState.value.target) ||
+    importing.value ||
+    verifying.value ||
+    exportingId.value !== null ||
+    batchExportState.value.status === "running" ||
+    backupState.value.status === "running" ||
+    restoreState.value.status === "running" ||
+    openingRestored.value
+);
+watch(iosImmersive, (immersive) => {
+  if (props.iosTab) emit("immersive", immersive);
+});
+
 let alive = true;
 let unlisten = null;
 let unlistenDrop = null;
@@ -209,6 +239,9 @@ let lastItems = null;
 let exportDialogOpen = false;
 let selectStemPending = false;
 const highlightTimers = new Map();
+const iosBrowsePreferences = new Map();
+// Settings doesn't own a separate list; retain the most recent browse scope there.
+let iosBrowseTab = "";
 
 const files = computed(() => listState.value.items);
 const sortValue = computed(
@@ -242,6 +275,41 @@ const browser = createFileBrowser({
   },
 });
 
+function filesInBrowseScope(items, tab) {
+  if (tab !== "photos") return items;
+  return items.filter(({ name }) => {
+    const category = fileTypeCategory(name);
+    return category === "image" || category === "video";
+  });
+}
+
+watch(
+  () => props.iosTab,
+  (tab) => {
+    if (!tab) return;
+    if (tab === iosBrowseTab) {
+      loadVisibleThumbnails();
+      return;
+    }
+    if (iosBrowseTab) {
+      iosBrowsePreferences.set(iosBrowseTab, {
+        query: { ...browseState.value.query },
+        mode: viewMode.value,
+      });
+    }
+    selection.clear();
+    if (tab === "settings") {
+      thumbnails.releaseAll();
+      return;
+    }
+    iosBrowseTab = tab;
+    const preferences = iosBrowsePreferences.get(tab);
+    browser.setQuery(preferences?.query ?? DEFAULT_QUERY);
+    browser.setFiles(filesInBrowseScope(files.value, tab));
+    setViewMode(preferences?.mode ?? (tab === "photos" ? "grid" : "list"));
+  }
+);
+
 const dragDrop = createDragDropController({
   notify: (next) => {
     if (!alive) return;
@@ -264,7 +332,7 @@ const listStore = createFileListStore({
     // 仅在文件集合真正变化时重置分页；加载中/错误状态不应打断“显示更多”。
     if (next.items !== lastItems) {
       lastItems = next.items;
-      browser.setFiles(next.items);
+      browser.setFiles(filesInBrowseScope(next.items, iosBrowseTab));
       // 列表刷新后，详情目标已不存在则自动关闭，存在则同步为最新元数据。
       details.sync(next.items);
     }
@@ -375,7 +443,7 @@ function isImageFile(file) {
 }
 
 function loadVisibleThumbnails() {
-  if (viewMode.value !== "grid") return;
+  if (viewMode.value !== "grid" || iosSettings.value) return;
   for (const file of browseState.value.visible) thumbnails.request(file);
 }
 
@@ -563,6 +631,9 @@ async function handleDeleteFolder(folder) {
     if (!alive) return;
     folders.value = folders.value.filter((item) => item.id !== folder.id);
     if (activeFolderId.value === folder.id) browser.setQuery({ folderId: null });
+    for (const { query } of iosBrowsePreferences.values()) {
+      if (query.folderId === folder.id) query.folderId = null;
+    }
     message.success(`已删除空文件夹「${folder.name}」。`);
   } catch (err) {
     if (!alive) return;
@@ -1647,19 +1718,36 @@ function handleKeydown(event) {
 }
 
 onMounted(async () => {
+  if (props.iosTab && props.iosTab !== "settings" && !iosBrowseTab) {
+    iosBrowseTab = props.iosTab;
+    if (iosBrowseTab === "photos") setViewMode("grid");
+  }
   window.addEventListener("keydown", handleKeydown);
   stopVaultUnavailableWatch = onVaultUnavailable(handleVaultUnavailable);
-  unlisten = await onImportProgress(handleProgress);
-  unlistenDrop = await onFileDrop(handleFileDrag);
-  unlistenBackup = await onBackupProgress(handleBackupProgress);
-  unlistenRestore = await onRestoreProgress(handleRestoreProgress);
+  // If locking unmounts this panel while Tauri registers a listener, discard
+  // the late registration instead of keeping a previous session subscribed.
+  function retainListener(stop) {
+    if (alive) return stop;
+    if (typeof stop === "function") stop();
+    return null;
+  }
+  unlisten = retainListener(await onImportProgress(handleProgress));
+  if (!alive) return;
+  unlistenDrop = retainListener(await onFileDrop(handleFileDrag));
+  if (!alive) return;
+  unlistenBackup = retainListener(await onBackupProgress(handleBackupProgress));
+  if (!alive) return;
+  unlistenRestore = retainListener(await onRestoreProgress(handleRestoreProgress));
+  if (!alive) return;
   // iOS 系统文件选择器不支持选择文件夹，移动端只保留多选文件导入。
-  mobile.value = Boolean((await getPlatformInfo()).mobile);
+  mobile.value = Boolean(props.iosTab || (await getPlatformInfo()).mobile);
+  if (!alive) return;
   await refresh({ silent: true });
 });
 
 onBeforeUnmount(() => {
   alive = false;
+  iosBrowsePreferences.clear();
   deletion.dispose();
   batchDeletion.dispose();
   batchExport.dispose();
@@ -1684,25 +1772,55 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="haven-card haven-card--wide haven-card--vault" aria-labelledby="vault-title">
+  <section
+    class="haven-card haven-card--wide haven-card--vault"
+    :class="{ 'haven-vault--ios': iosTab }"
+    aria-labelledby="vault-title"
+  >
     <div class="haven-vault__head">
       <h1
         id="vault-title"
         class="haven-section-title"
         :title="vaultPath ? `保险库位置：${vaultPath}` : undefined"
       >
-        {{ vaultName }}
+        {{ iosTitle || vaultName }}
       </h1>
       <div class="haven-vault__head-actions">
         <button
+          v-if="!iosTab || iosSettings"
           type="button"
           class="haven-link-button"
           @click="emit('appearance')"
         >
           外观
         </button>
+        <button v-if="iosTab" type="button" class="haven-link-button" @click="handleLock">
+          锁定保险库
+        </button>
         <span class="haven-vault__status">已解锁</span>
       </div>
+    </div>
+
+    <div v-if="iosTab && !iosSettings" class="haven-ios-workspace-actions">
+      <n-button
+        v-if="iosTab === 'photos'"
+        type="primary"
+        :loading="importing"
+        :disabled="importing"
+        @click="handleImportFromPhotos"
+      >
+        从相册导入
+      </n-button>
+      <n-button v-else-if="iosTab === 'files'" type="primary" :loading="importing" @click="handleImport">
+        导入文件
+      </n-button>
+      <n-button
+        v-if="iosTab === 'files' && files.length === 0 && folders.length === 0"
+        secondary
+        @click="openCreateFolder"
+      >
+        新建文件夹
+      </n-button>
     </div>
 
     <div v-if="dropState.active" class="haven-dropzone" role="status" aria-live="polite">
@@ -1871,7 +1989,8 @@ onBeforeUnmount(() => {
       </ul>
     </div>
 
-    <div v-if="listState.loading && files.length === 0" class="haven-empty">
+    <template v-if="!iosSettings">
+    <div v-if="listState.loading && files.length === 0" class="haven-empty" role="status">
       <p class="haven-empty__title">正在读取保险库…</p>
     </div>
 
@@ -1886,10 +2005,12 @@ onBeforeUnmount(() => {
       >
     </div>
 
-    <div v-else-if="files.length === 0" class="haven-empty">
+    <div v-else-if="files.length === 0 && !(iosTab === 'files' && folders.length > 0)" class="haven-empty">
       <p class="haven-empty__title">保险库里还没有文件</p>
       <p class="haven-empty__text">
-        点击「导入文件」选择文件<template v-if="!mobile">，或用「导入文件夹」递归导入其中的普通文件</template>。
+        <template v-if="iosTab === 'photos'">使用「从相册导入」添加照片或视频。</template>
+        <template v-else-if="iosTab === 'search'">导入文件后，即可按文件名查找。</template>
+        <template v-else>点击「导入文件」选择文件<template v-if="!mobile">，或用「导入文件夹」递归导入其中的普通文件</template>。</template>
         <br />
         原文件会保留在原来的位置，不会被自动删除。
       </p>
@@ -1904,7 +2025,7 @@ onBeforeUnmount(() => {
         <button type="button" class="haven-link-button" @click="refresh()">重试</button>
       </p>
 
-      <div class="haven-folders" aria-label="文件夹">
+      <div v-if="iosTab !== 'search'" class="haven-folders" aria-label="文件夹">
         <div class="haven-folders__list">
           <button
             type="button"
@@ -2008,7 +2129,7 @@ onBeforeUnmount(() => {
         <n-select
           class="haven-toolbar__select"
           :value="browseState.query.type"
-          :options="TYPE_OPTIONS"
+          :options="iosTab === 'photos' ? MEDIA_TYPE_OPTIONS : TYPE_OPTIONS"
           aria-label="文件类型"
           @update:value="handleTypeChange"
         />
@@ -2111,6 +2232,7 @@ onBeforeUnmount(() => {
         <p class="haven-empty__title">
           <template v-if="trimmedKeyword">没有找到包含「{{ trimmedKeyword }}」的文件</template>
           <template v-else-if="activeFolder">文件夹「{{ activeFolder.name }}」中还没有文件</template>
+          <template v-else-if="iosTab === 'photos'">这里还没有照片或视频</template>
           <template v-else>当前分类下还没有文件</template>
         </p>
         <p class="haven-empty__text">可以清除搜索和筛选条件，查看全部文件。</p>
@@ -2373,10 +2495,12 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </template>
+    </template>
 
-    <div class="haven-actions haven-actions--start">
+    <div v-if="!iosTab || iosSettings" class="haven-actions haven-actions--start">
       <div class="haven-actions__row">
         <n-button
+          v-if="!iosTab"
           type="primary"
           size="large"
           :loading="importing"
@@ -2386,7 +2510,7 @@ onBeforeUnmount(() => {
           导入文件
         </n-button>
         <n-button
-          v-if="mobile"
+          v-if="mobile && !iosTab"
           size="large"
           secondary
           :loading="importing"
@@ -2396,7 +2520,7 @@ onBeforeUnmount(() => {
           从相册导入
         </n-button>
         <n-button
-          v-if="!mobile"
+          v-if="!mobile && !iosTab"
           size="large"
           secondary
           :loading="importing"
@@ -2432,7 +2556,7 @@ onBeforeUnmount(() => {
         >
           恢复保险库
         </n-button>
-        <n-button quaternary size="large" @click="handleLock">锁定保险库</n-button>
+        <n-button v-if="!iosTab" quaternary size="large" @click="handleLock">锁定保险库</n-button>
       </div>
     </div>
 

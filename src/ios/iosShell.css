@@ -1,0 +1,210 @@
+/* Only descendants of the native iOS entry receive the mobile layout. */
+.ios-shell {
+  --ios-background: var(--haven-bg-top);
+  --ios-surface: var(--haven-surface-solid);
+  --ios-text: var(--haven-ink);
+  --ios-muted: var(--haven-ink-faint);
+  --ios-accent: var(--haven-accent);
+  --ios-line: var(--haven-line);
+  --ios-gutter: clamp(16px, 4vw, 28px);
+  --ios-hit: 44px;
+  height: 100%;
+  color: var(--ios-text);
+  background: var(--ios-background);
+  font: 17px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+
+.ios-shell .haven-screen {
+  position: relative;
+  align-items: stretch;
+  padding: 0;
+  overflow: hidden;
+  background: var(--ios-background);
+}
+
+.ios-shell .haven-screen__content {
+  align-items: center;
+  justify-content: flex-start;
+  flex: 1 1 auto;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: none;
+  padding: calc(env(safe-area-inset-top) + 20px)
+    max(var(--ios-gutter), env(safe-area-inset-right))
+    max(20px, env(safe-area-inset-bottom))
+    max(var(--ios-gutter), env(safe-area-inset-left));
+}
+
+.ios-shell [data-vault-view]:not([data-vault-view="unlocked"]) .haven-screen__content {
+  padding-top: calc(env(safe-area-inset-top) + 76px);
+}
+
+.ios-shell .haven-screen__content > .haven-card {
+  width: min(100%, 520px);
+  max-width: none;
+  padding: 20px 0 24px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  animation: none;
+}
+
+.ios-shell .haven-screen__content > .haven-vault--ios {
+  width: min(100%, 820px);
+  min-height: 0;
+  height: auto;
+  overflow: visible;
+  padding: 0;
+}
+
+.ios-shell .haven-vault__head {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 12px;
+}
+
+.ios-shell .haven-vault__head-actions,
+.ios-shell .haven-ios-workspace-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ios-shell .haven-ios-workspace-actions {
+  margin-bottom: 12px;
+}
+
+.ios-shell .haven-vault--ios .haven-section-title,
+.ios-shell .haven-screen__content > .haven-card > .haven-section-title {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  font-weight: 650;
+  font-size: clamp(28px, 7vw, 32px);
+  letter-spacing: 0;
+  line-height: 1.18;
+}
+
+.ios-shell .haven-title {
+  color: var(--ios-text);
+  font: 700 clamp(36px, 10vw, 48px)/1.08 -apple-system, BlinkMacSystemFont, sans-serif;
+  letter-spacing: -0.025em;
+}
+
+.ios-shell .haven-path,
+.ios-shell .haven-help,
+.ios-shell .haven-intro,
+.ios-shell .haven-hint {
+  overflow-wrap: anywhere;
+}
+
+.ios-shell .haven-appearance {
+  top: calc(env(safe-area-inset-top) + 14px);
+  right: max(var(--ios-gutter), env(safe-area-inset-right));
+}
+
+.ios-native button:not(.n-base-clear, .n-base-selection-tag__close, .n-tag__close) {
+  min-height: var(--ios-hit);
+}
+
+.ios-native button:focus-visible {
+  outline: 2px solid var(--ios-accent);
+  outline-offset: 2px;
+}
+
+.ios-shell .n-input__input-el,
+.ios-shell .n-input__textarea-el {
+  font-size: 16px;
+}
+
+.ios-shell .n-input,
+.ios-shell .n-base-selection {
+  --n-height: var(--ios-hit) !important;
+  min-height: var(--ios-hit);
+}
+
+.ios-native .haven-preview {
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+
+.ios-native :is(.haven-details, .haven-delete) {
+  align-items: flex-end;
+  padding: env(safe-area-inset-top) 0 0;
+}
+
+.ios-native :is(.haven-details__panel, .haven-delete__panel) {
+  width: min(100%, 560px);
+  max-height: calc(100dvh - env(safe-area-inset-top) - 12px);
+  overflow: auto;
+  border-radius: 20px 20px 0 0;
+  padding: 20px max(16px, env(safe-area-inset-right))
+    calc(20px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+
+.ios-shell .ios-tabs {
+  flex: none;
+  z-index: 5;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  border-top: 1px solid var(--ios-line);
+  background: var(--ios-surface);
+  padding: 4px max(12px, env(safe-area-inset-right))
+    calc(4px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+
+.ios-shell .ios-tabs button {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px 0;
+  border: 0;
+  border-radius: 10px;
+  color: var(--ios-muted);
+  background: transparent;
+  font: 500 0.75rem/1.2 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ios-shell .ios-tabs button[aria-current="page"] {
+  color: var(--ios-accent);
+  font-weight: 700;
+}
+
+.ios-shell .ios-tabs button:active,
+.ios-shell .ios-tabs button[aria-current="page"] .ios-tabs__icon {
+  background: var(--haven-accent-soft);
+}
+
+.ios-shell .ios-tabs__icon {
+  display: grid;
+  place-items: center;
+  width: min(100%, 50px);
+  height: 28px;
+  border-radius: 14px;
+}
+
+.ios-shell .ios-tabs__icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ios-shell .haven-card,
+  .ios-native .haven-preview__panel,
+  .ios-native .haven-details__panel,
+  .ios-native .haven-delete__panel,
+  .ios-shell .ios-tabs button {
+    animation: none;
+    transition: none;
+  }
+}
