@@ -8,7 +8,8 @@
   --ios-line: var(--haven-line);
   --ios-gutter: clamp(16px, 4vw, 28px);
   --ios-hit: 44px;
-  height: 100%;
+  position: fixed;
+  inset: 0;
   color: var(--ios-text);
   background: var(--ios-background);
   font: 17px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
@@ -25,12 +26,13 @@
 .ios-shell .haven-screen__content {
   align-items: center;
   justify-content: flex-start;
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-height: 0;
   margin: 0;
   overflow: auto;
   overscroll-behavior-y: contain;
   scrollbar-width: none;
-  padding: calc(env(safe-area-inset-top) + 20px)
+  padding: calc(env(safe-area-inset-top) + 12px)
     max(var(--ios-gutter), env(safe-area-inset-right))
     max(20px, env(safe-area-inset-bottom))
     max(var(--ios-gutter), env(safe-area-inset-left));
@@ -78,7 +80,51 @@
 }
 
 .ios-shell .haven-ios-workspace-actions {
-  margin-bottom: 12px;
+  margin-bottom: 8px;
+}
+
+.ios-shell .haven-toolbar--ios-compact {
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.ios-shell .haven-toolbar--ios-compact .haven-toolbar__search {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.ios-shell .haven-toolbar__filter-toggle {
+  flex: none;
+  padding: 0 12px;
+  border: 1px solid var(--ios-line);
+  border-radius: 8px;
+  background: var(--ios-surface);
+  color: var(--ios-text);
+  font: inherit;
+  font-size: 0.875rem;
+}
+
+.ios-shell .haven-toolbar__filter-toggle.is-active {
+  color: var(--ios-accent);
+  background: var(--haven-accent-soft);
+}
+
+.ios-shell .haven-list-status .haven-selection {
+  min-width: 0;
+}
+
+.ios-shell .haven-grid-card__media {
+  aspect-ratio: auto;
+  height: clamp(80px, 25vw, 112px);
+}
+
+.ios-shell .haven-grid-card__actions {
+  padding: 0 6px 4px;
+}
+
+.ios-shell .haven-grid-card__action {
+  min-width: var(--ios-hit);
+  padding-inline: 4px;
 }
 
 .ios-shell .haven-vault--ios .haven-section-title,

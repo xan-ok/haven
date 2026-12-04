@@ -203,6 +203,8 @@ const folderDialog = ref({ ...IDLE_FOLDER_DIALOG });
 const moveState = ref({ ...IDLE_MOVE_STATE });
 const backupState = ref({ status: "idle", processed: 0, total: 0, bytes: 0 });
 const backupResult = ref(null);
+const backupUnverified = ref(null);
+const backupInFlight = computed(() => backupState.value.status !== "idle");
 const backupVerificationPrompt = ref(false);
 const backupVerificationView = ref(null);
 let resolveBackupVerification = null;
@@ -212,6 +214,13 @@ const openingRestored = ref(false);
 const restoreDialog = ref({ ...IDLE_RESTORE_DIALOG });
 
 const iosSettings = computed(() => props.iosTab === "settings");
+const compactIosFilters = computed(() => props.iosTab === "photos" || props.iosTab === "files");
+const iosFiltersOpen = ref(false);
+const iosFiltersActive = computed(() => {
+  const query = browseState.value.query;
+  return query.favoriteOnly || query.type !== DEFAULT_QUERY.type ||
+    query.sortKey !== DEFAULT_QUERY.sortKey || query.sortDirection !== DEFAULT_QUERY.sortDirection;
+});
 const iosTitle = computed(() => IOS_TABS.find(({ id }) => id === props.iosTab)?.label);
 const iosImmersive = computed(
   () =>
@@ -293,6 +302,7 @@ watch(
   () => props.iosTab,
   (tab) => {
     if (!tab) return;
+    iosFiltersOpen.value = false;
     if (tab === iosBrowseTab) {
       loadVisibleThumbnails();
       return;
@@ -1273,7 +1283,7 @@ async function runImport(paths) {
 }
 
 async function handleImport() {
-  if (importing.value) return;
+  if (importing.value || (props.iosTab && backupInFlight.value)) return;
   const paths = await chooseFiles("选择要导入保险库的文件");
   if (!paths.length) return;
   await runImport(paths);
@@ -1281,7 +1291,7 @@ async function handleImport() {
 
 /** 移动端相册/照片库导入。iOS 走 PHPicker（系统相册选择器）。 */
 async function handleImportFromPhotos() {
-  if (importing.value) return;
+  if (importing.value || (props.iosTab && backupInFlight.value)) return;
   const paths = await chooseMediaFiles("选择要导入的照片或视频");
   if (!paths.length) return;
   await runImport(paths);
@@ -1331,7 +1341,7 @@ async function handleCancel() {
 }
 
 async function handleVerify() {
-  if (verifying.value) return;
+  if (verifying.value || (props.iosTab && backupInFlight.value)) return;
   verifying.value = true;
   verifyReport.value = null;
   try {
@@ -1383,7 +1393,7 @@ function promptBackupVerification() {
 
 /** FR-44：选择目录后复制加密数据；取消选择不执行任何操作。 */
 async function handleBackupVault() {
-  if (backupState.value.status === "running") return;
+  if (backupInFlight.value) return;
   if (restoreState.value.status === "running") {
     message.warning("请等待当前恢复操作完成后再备份保险库。");
     return;
@@ -1408,6 +1418,7 @@ async function handleBackupVault() {
   if (mobile.value) {
     // iOS：备份打成一个归档文件，交给系统「存储到文件」保存。
     backupResult.value = null;
+    backupUnverified.value = null;
     backupState.value = { status: "running", processed: 0, total: 0, bytes: 0 };
     let archive = null;
     try {
@@ -1421,11 +1432,15 @@ async function handleBackupVault() {
         } catch (error) {
           if (!alive) return;
           if (normalizeError(error).code !== "BACKUP_SAVE_RESELECT_REQUIRED") throw error;
+          backupState.value = { ...backupState.value, status: "saved-unverified" };
+          backupUnverified.value = "awaiting";
           const verify = await promptBackupVerification();
           if (!alive) return;
+          if (verify) backupState.value = { ...backupState.value, status: "verifying" };
           saved = verify ? await confirmMobileBackupArchive(archive.operationId) : null;
           if (!alive) return;
           if (saved === null) {
+            backupUnverified.value = "cancelled";
             message.warning("备份可能已保存，但尚未验证其内容。");
             return;
           }
@@ -1447,6 +1462,7 @@ async function handleBackupVault() {
         fileCount: archive.fileCount,
         totalBytes: props.iosTab ? saved : archive.size,
       };
+      backupUnverified.value = null;
       message.success(`保险库已备份为加密归档：${archive.fileCount} 个文件。`);
     } catch (err) {
       if (!alive) return;
@@ -1462,6 +1478,7 @@ async function handleBackupVault() {
       if (archive?.operationId) {
         await discardMobileExport(archive.operationId).catch(() => {});
       }
+      if (alive && backupUnverified.value === "awaiting") backupUnverified.value = "failed";
       if (alive) backupState.value = { status: "idle", processed: 0, total: 0, bytes: 0 };
     }
     return;
@@ -1509,7 +1526,7 @@ function handleRestoreProgress(progress) {
 /** FR-45/46：选择备份目录后输入该备份的主密码；取消任一步即退出，不产生恢复结果。 */
 async function handleRestoreVault() {
   if (restoreState.value.status === "running") return;
-  if (backupState.value.status === "running") {
+  if (backupInFlight.value) {
     message.warning("请等待当前备份操作完成后再恢复保险库。");
     return;
   }
@@ -1852,12 +1869,12 @@ onBeforeUnmount(() => {
         v-if="iosTab === 'photos'"
         type="primary"
         :loading="importing"
-        :disabled="importing"
+        :disabled="importing || backupInFlight"
         @click="handleImportFromPhotos"
       >
         从相册导入
       </n-button>
-      <n-button v-else-if="iosTab === 'files'" type="primary" :loading="importing" @click="handleImport">
+      <n-button v-else-if="iosTab === 'files'" type="primary" :loading="importing" :disabled="backupInFlight" @click="handleImport">
         导入文件
       </n-button>
       <n-button
@@ -1910,14 +1927,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      v-if="backupState.status === 'running'"
+      v-if="backupState.status === 'running' && (!iosTab || iosSettings)"
       class="haven-import-progress"
       role="status"
       aria-live="polite"
     >
       <div>
         <p class="haven-import-progress__title">正在备份保险库…</p>
-        <p class="haven-import-progress__meta">
+        <p v-if="!iosTab || backupState.total > 0" class="haven-import-progress__meta">
           已复制 {{ backupState.processed }} / {{ backupState.total }} 个加密文件（{{
             formatFileSize(backupState.bytes)
           }}）
@@ -1926,21 +1943,34 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      v-if="backupVerificationPrompt"
+      v-if="backupVerificationPrompt && iosSettings"
       ref="backupVerificationView"
       class="haven-import-result"
     >
-      <p class="haven-import-result__head">验证已保存的备份</p>
-      <p class="haven-import-progress__meta">
-        系统未允许直接读取保存位置。请选回刚保存的归档，校验通过后才会显示备份成功。
-      </p>
+      <div role="status">
+        <p class="haven-import-result__head">备份已提交保存，等待验证</p>
+        <p class="haven-import-progress__meta">
+          请选回刚保存的归档。验证通过后，Haven 会确认备份完成。
+        </p>
+      </div>
       <div class="haven-actions__row">
         <n-button type="primary" @click="answerBackupVerification(true)">选择归档</n-button>
         <n-button quaternary @click="answerBackupVerification(false)">取消验证</n-button>
       </div>
     </div>
 
-    <div v-if="backupResult" class="haven-import-result">
+    <div v-if="iosSettings && backupState.status === 'verifying'" class="haven-import-progress" role="status">
+      <p class="haven-import-progress__title">正在选择并验证备份归档…</p>
+    </div>
+
+    <div v-if="iosSettings && backupUnverified && !backupInFlight" class="haven-import-result" role="status">
+      <p class="haven-import-result__head">
+        {{ backupUnverified === "cancelled" ? "已取消验证" : "未能完成备份验证" }}
+      </p>
+      <p class="haven-import-progress__meta">未确认归档完整性。需要确认时，请重新备份并完成验证。</p>
+    </div>
+
+    <div v-if="backupResult && (!iosTab || iosSettings)" class="haven-import-result">
       <p class="haven-import-result__head">
         备份完成：{{ backupResult.fileCount }} 个加密文件，共
         {{ formatFileSize(backupResult.totalBytes) }}
@@ -1954,7 +1984,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      v-if="restoreState.status === 'running'"
+      v-if="restoreState.status === 'running' && (!iosTab || iosSettings)"
       class="haven-import-progress"
       role="status"
       aria-live="polite"
@@ -1969,7 +1999,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="restoreResult" class="haven-import-result">
+    <div v-if="restoreResult && (!iosTab || iosSettings)" class="haven-import-result">
       <p class="haven-import-result__head">
         恢复完成：{{ restoreResult.fileCount }} 个加密文件，共
         {{ formatFileSize(restoreResult.totalBytes) }}
@@ -2163,7 +2193,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="haven-toolbar">
+      <div class="haven-toolbar" :class="{ 'haven-toolbar--ios-compact': compactIosFilters }">
         <n-input
           class="haven-toolbar__search"
           :value="browseState.query.keyword"
@@ -2172,60 +2202,72 @@ onBeforeUnmount(() => {
           :input-props="{ id: 'haven-search', 'aria-label': '搜索文件名' }"
           @update:value="handleKeyword"
         />
-        <div class="haven-view-toggle" role="group" aria-label="收藏筛选">
-          <button
-            type="button"
-            class="haven-view-toggle__btn"
-            :class="{ 'is-active': !browseState.query.favoriteOnly }"
-            :aria-pressed="!browseState.query.favoriteOnly"
-            @click="setFavoriteFilter(false)"
-          >
-            全部文件
-          </button>
-          <button
-            type="button"
-            class="haven-view-toggle__btn"
-            :class="{ 'is-active': browseState.query.favoriteOnly === true }"
-            :aria-pressed="browseState.query.favoriteOnly === true"
-            @click="setFavoriteFilter(true)"
-          >
-            已收藏
-          </button>
-        </div>
-        <n-select
-          class="haven-toolbar__select"
-          :value="browseState.query.type"
-          :options="iosTab === 'photos' ? MEDIA_TYPE_OPTIONS : TYPE_OPTIONS"
-          aria-label="文件类型"
-          @update:value="handleTypeChange"
-        />
-        <n-select
-          class="haven-toolbar__select haven-toolbar__select--sort"
-          :value="sortValue"
-          :options="SORT_OPTIONS"
-          aria-label="排序方式"
-          @update:value="handleSortChange"
-        />
-        <div class="haven-view-toggle" role="group" aria-label="视图方式">
-          <button
-            type="button"
-            class="haven-view-toggle__btn"
-            :class="{ 'is-active': viewMode === 'list' }"
-            :aria-pressed="viewMode === 'list'"
-            @click="setViewMode('list')"
-          >
-            列表
-          </button>
-          <button
-            type="button"
-            class="haven-view-toggle__btn"
-            :class="{ 'is-active': viewMode === 'grid' }"
-            :aria-pressed="viewMode === 'grid'"
-            @click="setViewMode('grid')"
-          >
-            网格
-          </button>
-        </div>
+        <button
+          v-if="compactIosFilters"
+          type="button"
+          class="haven-toolbar__filter-toggle"
+          :class="{ 'is-active': iosFiltersActive }"
+          :aria-expanded="iosFiltersOpen"
+          @click="iosFiltersOpen = !iosFiltersOpen"
+        >
+          {{ iosFiltersOpen ? "收起" : iosFiltersActive ? "筛选 · 已应用" : "筛选与排序" }}
+        </button>
+        <template v-if="!compactIosFilters || iosFiltersOpen">
+          <div class="haven-view-toggle" role="group" aria-label="收藏筛选">
+            <button
+              type="button"
+              class="haven-view-toggle__btn"
+              :class="{ 'is-active': !browseState.query.favoriteOnly }"
+              :aria-pressed="!browseState.query.favoriteOnly"
+              @click="setFavoriteFilter(false)"
+            >
+              全部文件
+            </button>
+            <button
+              type="button"
+              class="haven-view-toggle__btn"
+              :class="{ 'is-active': browseState.query.favoriteOnly === true }"
+              :aria-pressed="browseState.query.favoriteOnly === true"
+              @click="setFavoriteFilter(true)"
+            >
+              已收藏
+            </button>
+          </div>
+          <n-select
+            class="haven-toolbar__select"
+            :value="browseState.query.type"
+            :options="iosTab === 'photos' ? MEDIA_TYPE_OPTIONS : TYPE_OPTIONS"
+            aria-label="文件类型"
+            @update:value="handleTypeChange"
+          />
+          <n-select
+            class="haven-toolbar__select haven-toolbar__select--sort"
+            :value="sortValue"
+            :options="SORT_OPTIONS"
+            aria-label="排序方式"
+            @update:value="handleSortChange"
+          />
+          <div class="haven-view-toggle" role="group" aria-label="视图方式">
+            <button
+              type="button"
+              class="haven-view-toggle__btn"
+              :class="{ 'is-active': viewMode === 'list' }"
+              :aria-pressed="viewMode === 'list'"
+              @click="setViewMode('list')"
+            >
+              列表
+            </button>
+            <button
+              type="button"
+              class="haven-view-toggle__btn"
+              :class="{ 'is-active': viewMode === 'grid' }"
+              :aria-pressed="viewMode === 'grid'"
+              @click="setViewMode('grid')"
+            >
+              网格
+            </button>
+          </div>
+        </template>
       </div>
 
       <div class="haven-list-status">
@@ -2599,7 +2641,7 @@ onBeforeUnmount(() => {
           quaternary
           size="large"
           :loading="verifying"
-          :disabled="files.length === 0 || importing"
+          :disabled="files.length === 0 || importing || Boolean(iosTab && backupInFlight)"
           @click="handleVerify"
         >
           校验完整性
@@ -2607,8 +2649,8 @@ onBeforeUnmount(() => {
         <n-button
           quaternary
           size="large"
-          :loading="backupState.status === 'running'"
-          :disabled="backupState.status === 'running' || importing"
+          :loading="backupState.status === 'running' || backupState.status === 'verifying'"
+          :disabled="backupInFlight || importing"
           @click="handleBackupVault"
         >
           备份保险库
@@ -2617,7 +2659,7 @@ onBeforeUnmount(() => {
           quaternary
           size="large"
           :loading="restoreState.status === 'running'"
-          :disabled="restoreState.status === 'running' || backupState.status === 'running' || importing"
+          :disabled="restoreState.status === 'running' || backupInFlight || importing"
           @click="handleRestoreVault"
         >
           恢复保险库
