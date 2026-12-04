@@ -1838,9 +1838,11 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // 必须用字节切片取十六进制：`&input[i + 1..i + 3]` 在 `%` 后紧跟多字节
+        // UTF-8 字符（中文、emoji 等）时会落在字符内部，直接 panic。
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &input[i + 1..i + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(byte);
                 i += 3;
                 continue;
@@ -1849,7 +1851,7 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    // 安全解码：Rust 字符串必须是合法 UTF-8
+    // 解码后若不是合法 UTF-8，保留原始输入，避免产生损坏路径。
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
@@ -2722,6 +2724,44 @@ fn decrypt_to_vec(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn percent_decode_handles_utf8_and_encoded_paths() {
+        // 未编码的中文、空格与 emoji 原样保留。
+        assert_eq!(
+            percent_decode("/照片/我的 文件😀.jpg"),
+            "/照片/我的 文件😀.jpg"
+        );
+        // 编码后的中文、空格与 emoji 正常还原。
+        assert_eq!(
+            percent_decode(
+                "/%E7%85%A7%E7%89%87/%E6%88%91%E7%9A%84%20%E6%96%87%E4%BB%B6%F0%9F%98%80.jpg"
+            ),
+            "/照片/我的 文件😀.jpg"
+        );
+        // 百分号本身必须编码为 %25，否则会与后续十六进制混淆。
+        assert_eq!(percent_decode("100%25.jpg"), "100%.jpg");
+        // 非法编码保留原样。
+        assert_eq!(percent_decode("a%ZZb"), "a%ZZb");
+        assert_eq!(percent_decode("a%A"), "a%A");
+        assert_eq!(percent_decode("abc%"), "abc%");
+        // 回归：`%` 后紧跟多字节字符时不得因字符串切片越界而 panic。
+        assert_eq!(percent_decode("a%中b"), "a%中b");
+        assert_eq!(percent_decode("%😀"), "%😀");
+    }
+
+    #[test]
+    fn normalize_input_path_strips_file_scheme_and_decodes() {
+        assert_eq!(
+            normalize_input_path("file:///var/mobile/Photos/%E7%85%A7%E7%89%87.jpg"),
+            PathBuf::from("/var/mobile/Photos/照片.jpg")
+        );
+        // 桌面端纯路径不被改写。
+        assert_eq!(
+            normalize_input_path("/Users/pb/图片 1.png"),
+            PathBuf::from("/Users/pb/图片 1.png")
+        );
+    }
 
     fn test_key() -> Zeroizing<[u8; 32]> {
         Zeroizing::new(<[u8; 32]>::try_generate().expect("random key"))

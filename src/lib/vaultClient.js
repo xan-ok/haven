@@ -82,13 +82,40 @@ export function lockVault() {
 
 /** 系统目录选择器；取消时返回 null。 */
 export async function chooseDirectory(title) {
-  const selected = await open({ directory: true, multiple: false, title });
+  const selected = await withSystemModal(() =>
+    open({ directory: true, multiple: false, title })
+  );
   return typeof selected === "string" ? selected : null;
+}
+
+/**
+ * 系统选择器呈现期间告知原生当前处于 modal 状态，避免把界面暂时离开误判为真实后台。
+ * 成功、取消或抛错都必须成对调用 exit，否则会永久放宽后台锁定判定。
+ */
+async function withSystemModal(run) {
+  if (!isTauri()) return run();
+  try {
+    await invoke("begin_system_modal");
+  } catch {
+    // 原生不支持时保持原有行为，不影响选择结果。
+    return run();
+  }
+  try {
+    return await run();
+  } finally {
+    try {
+      await invoke("exit_system_modal");
+    } catch {
+      // 退出标记失败不应覆盖用户的选择结果。
+    }
+  }
 }
 
 /** FR-38：系统目录选择器，支持多选；取消时返回空数组。 */
 export async function chooseDirectories(title) {
-  const selected = await open({ directory: true, multiple: true, title });
+  const selected = await withSystemModal(() =>
+    open({ directory: true, multiple: true, title })
+  );
   if (Array.isArray(selected)) {
     return selected.filter((path) => typeof path === "string");
   }
@@ -97,7 +124,9 @@ export async function chooseDirectories(title) {
 
 /** 系统文件选择器；取消时返回空数组。 */
 export async function chooseFiles(title) {
-  const selected = await open({ directory: false, multiple: true, title });
+  const selected = await withSystemModal(() =>
+    open({ directory: false, multiple: true, title })
+  );
   if (Array.isArray(selected)) {
     return selected.filter((path) => typeof path === "string");
   }
@@ -112,12 +141,14 @@ export async function chooseFiles(title) {
 export async function chooseMediaFiles(title) {
   const platform = await getPlatformInfo();
   const usePickerMode = platform.mobile && isTauri();
-  const selected = await open({
-    directory: false,
-    multiple: true,
-    title,
-    ...(usePickerMode ? { pickerMode: "media" } : {}),
-  });
+  const selected = await withSystemModal(() =>
+    open({
+      directory: false,
+      multiple: true,
+      title,
+      ...(usePickerMode ? { pickerMode: "media" } : {}),
+    })
+  );
   if (Array.isArray(selected)) {
     return selected.filter((path) => typeof path === "string");
   }

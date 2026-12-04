@@ -31,6 +31,10 @@ impl CoverGate {
         self.generation.load(Ordering::SeqCst)
     }
 
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
     fn can_dismiss(&self, generation: u64) -> bool {
         self.active.load(Ordering::SeqCst) && self.current() == generation
     }
@@ -46,6 +50,18 @@ static GATE: CoverGate = CoverGate {
 #[cfg(target_os = "ios")]
 pub fn generation() -> u64 {
     GATE.current()
+}
+
+/// 进入后台时是否必须立即锁定主密钥。
+///
+/// `in_modal` 表示前端已声明正在呈现系统选择器（相册 / 文件）；
+/// `app_state` 对应 `UIApplicationState`（0 active / 1 inactive / 2 background）。
+///
+/// 系统选择器呈现时 App 仍在前台（inactive），不应锁定；但真正进入后台
+/// （按 Home、切换 App、锁屏）以及选择器期间主动切走，都必须立即锁定。
+#[cfg(any(target_os = "ios", test))]
+fn should_lock_on_background(in_modal: bool, app_state: isize) -> bool {
+    !in_modal || app_state == 2
 }
 
 /// 只有 scene 处于 active 且等待期间没有新的 `Suspended` 时才允许移除。
@@ -67,7 +83,7 @@ mod ui {
     use std::ffi::{c_char, c_void};
     use std::ptr;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
     use tauri::{Emitter, Manager};
 
     type Id = *mut c_void;
@@ -116,9 +132,12 @@ mod ui {
     static COVER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
     static INSTALLED: AtomicBool = AtomicBool::new(false);
-    // didEnterBackground 到来时先标记；1s 内 sceneDidBecomeActive 来了就取消。
-    // 这样 PHPicker 等临时全屏 modal 不会触发真 lock，锁屏/切 App 则正常锁。
-    static PENDING_LOCK: AtomicBool = AtomicBool::new(false);
+    // 前端在打开系统选择器（相册 / 文件）前后递增/递减此计数。
+    // 计数大于 0 表示当前处于系统 modal 呈现期间：此时 scene 可能进入
+    // inactive/background，但 App 并未真正离开，不应据此锁定主密钥。
+    // 若 modal 期间 App 进入真正的 background（applicationState == 2），
+    // 仍然按真实后台处理并立即锁定。
+    static MODAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
     static ORIGINAL_SCENE_WILL_RESIGN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIGINAL_SCENE_DID_ACTIVE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static ORIGINAL_SCENE_DID_BACKGROUND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -197,26 +216,50 @@ mod ui {
         unsafe { show() };
     }
 
-    unsafe fn enter_background_native() {
-        // 延迟 lock：3s 内 sceneDidBecomeActive 来了就取消（PHPicker 等临时 modal）。
-        // PHPicker 选照片通常 2-10s，3s 足够覆盖真 modal 返回，又能在真后台锁屏后及时锁。
-        PENDING_LOCK.store(true, Ordering::SeqCst);
-        unsafe { show() };
-        let handle = APP.get().cloned();
+    /// 读取 UIApplication.applicationState：0=active，1=inactive，2=background。
+    /// 必须在主线程调用；返回 2 表示 App 已真正进入后台。
+    unsafe fn application_state() -> isize {
+        let class = unsafe { objc_getClass(c"UIApplication".as_ptr()) };
+        let application = unsafe { object0(class, b"sharedApplication\0") };
+        if application.is_null() {
+            // 取不到时按后台处理，宁可多锁一次也不放松保护。
+            return 2;
+        }
+        type Function = unsafe extern "C" fn(Id, Sel) -> isize;
+        let function: Function = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { function(application, selector(b"applicationState\0")) }
+    }
+
+    /// 执行一次真实后台锁定。回到前台后再执行则跳过，避免把刚恢复的会话锁掉。
+    /// 锁定由原生生命周期唯一决定，前端不再参与发起锁定。
+    fn lock_if_still_background() {
+        let Some(app) = APP.get().cloned() else {
+            return;
+        };
+        let state = app.state::<crate::session::AppState>().inner().clone();
         std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-            std::thread::sleep(std::time::Duration::from_millis(3000));
-            if PENDING_LOCK.swap(false, Ordering::SeqCst) {
-                if let Some(app) = handle {
-                    let state = app.state::<crate::session::AppState>().inner().clone();
-                    let _ = state.lock();
-                }
+            if GATE.is_active() {
+                return;
             }
+            let _ = state.lock();
         }));
     }
 
+    unsafe fn enter_background_native() {
+        // 先显示遮罩，保证系统快照不包含解锁界面。
+        unsafe { show() };
+        // 系统选择器呈现期间 App 仍在前台（inactive），此时不应锁定；
+        // 真后台、锁屏、以及 modal 期间主动切走（applicationState == 2）都立即锁定。
+        let in_modal = MODAL_DEPTH.load(Ordering::SeqCst) > 0;
+        let app_state = unsafe { application_state() };
+        if !super::should_lock_on_background(in_modal, app_state) {
+            return;
+        }
+        lock_if_still_background();
+    }
+
     fn resume_native() {
-        // 取消 pending lock：PHPicker 返回等场景下 didBecomeActive 会在延迟窗口内触发。
-        PENDING_LOCK.store(false, Ordering::SeqCst);
+        // 只负责恢复遮罩门控并通知前端刷新状态；是否锁定已由原生决定。
         if !GATE.resume() {
             return;
         }
@@ -386,6 +429,18 @@ mod ui {
         }
     }
 
+    /// 前端打开系统选择器前递增；期间的后台回调按 modal 处理，不误锁。
+    pub fn begin_system_modal() {
+        MODAL_DEPTH.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 选择器结束（成功、取消或出错）后递减，与 `begin_system_modal` 一一配对。
+    pub fn exit_system_modal() {
+        let _ = MODAL_DEPTH.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+            Some(depth.saturating_sub(1))
+        });
+    }
+
     /// 启动时通过 Tauri 的 with_webview 在主线程注册；不在 Suspended 内异步派发。
     pub fn register_webview(webview: &tauri::webview::PlatformWebview) {
         WEBVIEW.store(webview.inner(), Ordering::Release);
@@ -506,9 +561,42 @@ pub fn install(app: &tauri::AppHandle) -> bool {
     ui::install(app)
 }
 
+/// 标记系统选择器（相册 / 文件）开始呈现；桌面端为空实现。
+pub fn begin_system_modal() {
+    #[cfg(target_os = "ios")]
+    ui::begin_system_modal();
+}
+
+/// 标记系统选择器结束；与 `begin_system_modal` 成对调用。
+pub fn exit_system_modal() {
+    #[cfg(target_os = "ios")]
+    ui::exit_system_modal();
+}
+
 #[cfg(test)]
 mod tests {
-    use super::CoverGate;
+    use super::{CoverGate, should_lock_on_background};
+
+    #[test]
+    fn system_modal_while_app_stays_in_foreground_does_not_lock() {
+        // 相册 / 文件选择器呈现：App 只是 inactive，不应锁定。
+        assert!(!should_lock_on_background(true, 1));
+    }
+
+    #[test]
+    fn real_background_always_locks_regardless_of_modal() {
+        // 按 Home、切换 App、锁屏：applicationState == 2，必须锁定。
+        assert!(should_lock_on_background(false, 2));
+        // 选择器打开期间主动切走，同样必须锁定。
+        assert!(should_lock_on_background(true, 2));
+    }
+
+    #[test]
+    fn background_without_modal_locks_even_if_state_reads_inactive() {
+        // 没有选择器声明时保持保守：宁可锁定也不放松保护。
+        assert!(should_lock_on_background(false, 1));
+        assert!(should_lock_on_background(false, 0));
+    }
 
     #[test]
     fn stale_resume_cannot_remove_a_newer_cover() {

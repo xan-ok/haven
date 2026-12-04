@@ -104,7 +104,7 @@ function scheduleMobileForegroundRetry(generation, resumeGeneration, nativeEvent
   }, 300);
 }
 
-/** 前台恢复：先锁定并渲染非解锁页，再请求后端校验代际并移除原生遮罩。 */
+/** 前台恢复：以原生生命周期决定的状态刷新界面，再校验代际并移除原生遮罩。 */
 async function handleMobileForeground(nativeGeneration = null, nativeEvent = false) {
   // 原生事件本身就是移动平台证据，不受平台信息探测失败影响。
   if (nativeEvent) mobile.value = true;
@@ -125,18 +125,14 @@ async function handleMobileForeground(nativeGeneration = null, nativeEvent = fal
       (!nativeEvent && document.visibilityState === "hidden")
     )
       return;
-    applyStatus(await lockVault());
-    await refreshStatus();
+    // 以原生生命周期决定的状态为准：真实后台已由原生侧锁定；
+    // 系统选择器返回时保险库仍为解锁态，此处不得主动锁定。
+    applyStatus(await getVaultStatus());
     if (
       generation !== lifecycleGeneration ||
       (!nativeEvent && document.visibilityState === "hidden")
     )
       return;
-    // 状态异常时保留两层遮罩，稍后重试，不在已解锁界面上继续移除流程。
-    if (status.value?.state === "unlocked") {
-      scheduleMobileForegroundRetry(generation, resumeGeneration, nativeEvent);
-      return;
-    }
     await nextTick();
     // nextTick 只提交 Vue DOM；再等待两帧，确保锁定页和 Web 遮罩已参与绘制。
     await new Promise((resolve) => {

@@ -321,22 +321,13 @@ async fn lock_vault(state: tauri::State<'_, AppState>) -> Result<VaultStatus, Va
         .map_err(|_| VaultError::internal())?
 }
 
-/// 前端已经呈现非解锁页面后，才允许移除 iOS 原生遮罩。
-/// 再次完成 Rust 锁定；若等待期间发生新的 Suspended，代际校验会拒绝移除。
+/// 前端已经呈现正确界面后，才允许移除 iOS 原生遮罩。
+/// 是否锁定由原生生命周期决定，这里不再强制锁定；代际校验防止旧请求撤掉新遮罩。
 #[tauri::command]
 async fn dismiss_mobile_privacy_cover(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     expected: u64,
 ) -> Result<bool, VaultError> {
-    let state = state.inner().clone();
-    let status = tauri::async_runtime::spawn_blocking(move || state.lock())
-        .await
-        .map_err(|_| VaultError::internal())??;
-    if status.state == "unlocked" {
-        return Err(VaultError::internal());
-    }
-
     #[cfg(target_os = "ios")]
     {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -355,6 +346,18 @@ async fn dismiss_mobile_privacy_cover(
         let _ = (app, expected);
         Ok(true)
     }
+}
+
+/// 前端打开系统选择器（相册 / 文件）前调用；仅 iOS 生效。
+#[tauri::command]
+fn begin_system_modal() {
+    ios_privacy::begin_system_modal();
+}
+
+/// 系统选择器结束后调用，与 `begin_system_modal` 成对；仅 iOS 生效。
+#[tauri::command]
+fn exit_system_modal() {
+    ios_privacy::exit_system_modal();
 }
 
 /// Web visibilitychange 回退路径在恢复开始时获取当前原生代际。
@@ -806,6 +809,8 @@ pub fn run() {
             platform_info,
             dismiss_mobile_privacy_cover,
             mobile_privacy_generation,
+            begin_system_modal,
+            exit_system_modal,
             prepare_mobile_export,
             discard_mobile_export,
             backup_vault_archive,
