@@ -273,6 +273,15 @@ mod ui {
         // 真后台、锁屏、以及 modal 期间主动切走（applicationState == 2）都立即锁定。
         let in_modal = MODAL_DEPTH.load(Ordering::SeqCst) > 0;
         let app_state = unsafe { application_state() };
+        // TEMP-DIAG: iOS 生命周期事件追踪
+        eprintln!(
+            "HAVEN_DIAG enter_background_native modal_depth={} in_modal={} app_state={} lock_decision={} ts={:?}",
+            MODAL_DEPTH.load(Ordering::SeqCst),
+            in_modal,
+            app_state,
+            super::should_lock_on_background(in_modal, app_state),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        );
         if !super::should_lock_on_background(in_modal, app_state) {
             return;
         }
@@ -355,6 +364,13 @@ mod ui {
     }
 
     unsafe extern "C" fn scene_did_enter_background(this: Id, selector: Sel, scene: Id) {
+        // TEMP-DIAG: iOS 生命周期事件追踪
+        eprintln!(
+            "HAVEN_DIAG scene_did_enter_background modal_depth={} app_state={} ts={:?}",
+            MODAL_DEPTH.load(Ordering::SeqCst),
+            unsafe { application_state() },
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        );
         unsafe { call_original(&ORIGINAL_SCENE_DID_BACKGROUND, this, selector, scene) }
         unsafe { enter_background_native() };
     }
@@ -377,6 +393,13 @@ mod ui {
     }
 
     unsafe extern "C" fn application_did_enter_background(this: Id, selector: Sel, app: Id) {
+        // TEMP-DIAG: iOS 生命周期事件追踪
+        eprintln!(
+            "HAVEN_DIAG application_did_enter_background modal_depth={} app_state={} ts={:?}",
+            MODAL_DEPTH.load(Ordering::SeqCst),
+            unsafe { application_state() },
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        );
         unsafe { call_original(&ORIGINAL_APP_DID_BACKGROUND, this, selector, app) }
         unsafe { enter_background_native() };
     }
