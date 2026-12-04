@@ -124,39 +124,34 @@ async function handleMobileForeground(nativeEvent = false, retries = 3) {
   let resumeGeneration = 0;
   try {
     resumeGeneration = await mobilePrivacyGeneration(privacyPageId);
-    if (
-      generation !== lifecycleGeneration ||
-      document.visibilityState === "hidden"
-    )
+    if (generation !== lifecycleGeneration) {
       return;
+    }
     if (!(resumeGeneration > 0)) {
-      privacyCover.value = false;
+      if (document.visibilityState !== "hidden") privacyCover.value = false;
       return;
     }
     const currentStatus = await getVaultStatus();
-    if (
-      generation !== lifecycleGeneration ||
-      document.visibilityState === "hidden"
-    )
+    if (generation !== lifecycleGeneration) {
       return;
+    }
     applyStatus(currentStatus);
     const renderedView = view.value;
     privacyCover.value = true;
     await nextTick();
-    // Rendering opportunity only. Native still validates the recovery ticket.
-    await new Promise((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(resolve));
-    });
+    // An active iOS Scene can still report a hidden document behind its native cover.
+    // A committed DOM and layout are actionable here even if WebKit suspends rAF.
+    // Native checks the ticket/Scene/Session again before revealing the web cover.
     const surface = recoveryView.value;
     if (
       generation !== lifecycleGeneration ||
-      document.visibilityState === "hidden" ||
       !surface?.isConnected ||
       surface.dataset.vaultView !== renderedView ||
       (renderedView === "locked" &&
         !surface.querySelector("#unlock-title")?.getClientRects().length)
-    )
+    ) {
       return;
+    }
     const removed = await dismissMobilePrivacyCover(
       resumeGeneration, currentStatus.state, privacyPageId,
     );
@@ -178,11 +173,6 @@ async function handleMobileForeground(nativeEvent = false, retries = 3) {
 async function handleVisibilityChange() {
   if (!mobile.value || !isTauri()) return;
   if (document.visibilityState === "hidden") {
-    lifecycleGeneration += 1;
-    if (resumeRetryTimer !== null) {
-      window.clearTimeout(resumeRetryTimer);
-      resumeRetryTimer = null;
-    }
     // 仅显示隐私遮罩防系统快照，不锁定主密钥。
     // 原生 enter_background_native() 负责真正 lock。
     privacyCover.value = true;
