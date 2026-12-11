@@ -1,7 +1,8 @@
 // 文件浏览：搜索、类型筛选与排序，全部在当前页面内存中完成。
 // 不接触密钥、不解密、不写入任何持久化状态。
 
-import { fileTypeCategory } from "./fileFormat.js";
+import { fileExtensionLabel, fileTypeCategory } from "./fileFormat.js";
+import { importedLocalDate, matchesImportRange } from "./importDate.js";
 
 export const FILE_TYPE_ALL = "all";
 
@@ -15,7 +16,8 @@ export const DEFAULT_QUERY = Object.freeze({
   folderId: null,
 });
 
-const SORT_KEYS = new Set(["importedAt", "size"]);
+const SORT_KEYS = new Set(["importedAt", "size", "name", "type"]);
+const nameOrder = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
 const PAGE_SIZE = 60;
 
 function toNumber(value) {
@@ -66,13 +68,15 @@ export function countFilesByFolder(files) {
 /** 返回筛选后的新数组，不修改输入。 */
 export function filterFiles(
   files,
-  { keyword = "", type = FILE_TYPE_ALL, favoriteOnly = false, folderId = null } = {}
+  { keyword = "", type = FILE_TYPE_ALL, favoriteOnly = false, folderId = null, importRange = "all" } = {},
+  now = new Date()
 ) {
   if (!Array.isArray(files)) return [];
   const trimmed = normalizeKeyword(keyword);
   const onlyFavorites = favoriteOnly === true;
   const scopedFolder = typeof folderId === "string" && folderId.length > 0 ? folderId : null;
-  if (!trimmed && (!type || type === FILE_TYPE_ALL) && !onlyFavorites && !scopedFolder) {
+  const filterImportDate = importRange && importRange !== "all";
+  if (!trimmed && (!type || type === FILE_TYPE_ALL) && !onlyFavorites && !scopedFolder && !filterImportDate) {
     return [...files];
   }
   return files.filter(
@@ -80,7 +84,8 @@ export function filterFiles(
       matchesKeyword(file?.name, trimmed) &&
       matchesType(file?.name, type) &&
       matchesFavorite(file, onlyFavorites) &&
-      matchesFolder(file, scopedFolder)
+      matchesFolder(file, scopedFolder) &&
+      (!filterImportDate || matchesImportRange(importedLocalDate(file?.importedAt), importRange, now))
   );
 }
 
@@ -92,10 +97,20 @@ export function sortFiles(files, { key = "importedAt", direction = "desc" } = {}
   if (!Array.isArray(files)) return [];
   const sortKey = SORT_KEYS.has(key) ? key : "importedAt";
   const factor = direction === "asc" ? 1 : -1;
-  const valueOf = (file) => (sortKey === "size" ? toNumber(file?.size) : toNumber(file?.importedAt));
+  const valueOf = (file) => {
+    switch (sortKey) {
+      case "name": return String(file?.name ?? "");
+      case "type": return fileExtensionLabel(file?.name);
+      default: return toNumber(file?.[sortKey]);
+    }
+  };
 
   return [...files].sort((left, right) => {
-    const primary = (valueOf(left) - valueOf(right)) * factor;
+    const leftValue = valueOf(left);
+    const rightValue = valueOf(right);
+    const primary = (typeof leftValue === "string"
+      ? nameOrder.compare(leftValue, rightValue)
+      : leftValue - rightValue) * factor;
     if (primary !== 0) return primary;
 
     const byTime = toNumber(right?.importedAt) - toNumber(left?.importedAt);

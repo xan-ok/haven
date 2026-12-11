@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ApertureTaskDock from "./ApertureTaskDock.vue";
 import { applyQuery, countFilesByFolder, DEFAULT_QUERY, normalizeKeyword } from "../lib/fileBrowser.js";
-import { fileTypeCategory, fileTypeLabel, formatFileSize } from "../lib/fileFormat.js";
+import { fileExtensionLabel, fileTypeCategory, formatFileSize } from "../lib/fileFormat.js";
 import { createThumbnailController } from "../lib/thumbnailController.js";
 import { previewThumbnail } from "../lib/vaultClient.js";
 import { createPhotoLongPress, PHOTO_PAGE_SIZE } from "./photoHomeModel.js";
@@ -33,7 +33,11 @@ const TYPES = [["all", "全部类型"], ["image", "图片"], ["video", "视频"]
 const SORTS = [
   ["importedAt:desc", "导入时间：新到旧"], ["importedAt:asc", "导入时间：旧到新"],
   ["size:desc", "大小：大到小"], ["size:asc", "大小：小到大"],
+  ["name:asc", "名称：升序"], ["name:desc", "名称：降序"],
+  ["type:asc", "类型：升序"], ["type:desc", "类型：降序"],
 ];
+const DATE_RANGES = [["all", "全部时间"], ["month", "本月"], ["year", "今年"], ["prior", "去年"]];
+const initialQuery = { ...DEFAULT_QUERY, importRange: "all" };
 const FILE_ACTIONS = [
   ["favorite", "收藏"], ["details", "详情"], ["rename", "重命名"],
   ["move", "移动"], ["export", "导出"], ["delete", "删除"],
@@ -45,7 +49,7 @@ const root = ref(null);
 const dialog = ref(null);
 const searchInput = ref(null);
 const folderId = ref(null);
-const scopedQuery = ref({ ...DEFAULT_QUERY });
+const scopedQuery = ref({ ...initialQuery });
 const loadedCount = ref(PHOTO_PAGE_SIZE);
 const selecting = ref(false);
 const sheet = ref("");
@@ -79,7 +83,10 @@ const allSelected = computed(() =>
 );
 const sortValue = computed(() => `${scopedQuery.value.sortKey}:${scopedQuery.value.sortDirection}`);
 const sortLabel = computed(() => SORTS.find(([id]) => id === sortValue.value)?.[1]);
-const filtering = computed(() => Boolean(scopedQuery.value.keyword || scopedQuery.value.favoriteOnly || scopedQuery.value.type !== "all"));
+const filtering = computed(() => Boolean(
+  scopedQuery.value.keyword || scopedQuery.value.favoriteOnly ||
+  scopedQuery.value.type !== "all" || scopedQuery.value.importRange !== "all"
+));
 const searchHitCount = computed(() => sheet.value === "search" ? applyQuery(props.files, {
   ...scopedQuery.value,
   keyword: draftKeyword.value,
@@ -298,19 +305,13 @@ function applySearch() {
 
 function clearFilters() {
   if (props.searchMode) draftKeyword.value = "";
-  applyQueryPatch({ keyword: "", favoriteOnly: false, type: "all" }, false);
+  applyQueryPatch({ keyword: "", favoriteOnly: false, type: "all", importRange: "all" }, false);
 }
 
 function formatDate(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return "—";
   const date = new Date(seconds * 1000);
   return Number.isNaN(date.getTime()) ? "—" : VIEW_DATE.format(date);
-}
-
-function displayType(file) {
-  const category = fileTypeLabel(file.name);
-  if (category !== "文件") return category;
-  return file.name.match(/.([a-z0-9]{1,8})$/i)?.[1].toUpperCase() ?? category;
 }
 
 function setSort(value) {
@@ -510,6 +511,7 @@ onBeforeUnmount(() => {
           </span>
           <span v-if="scopedQuery.favoriteOnly">已收藏</span>
           <span v-if="scopedQuery.type !== 'all'">{{ TYPES.find(([value]) => value === scopedQuery.type)?.[1] }}</span>
+          <span v-if="scopedQuery.importRange !== 'all'">{{ DATE_RANGES.find(([value]) => value === scopedQuery.importRange)?.[1] }}导入</span>
         </p>
         <button type="button" aria-label="清除文件筛选条件" @click="clearFilters">清除</button>
       </div>
@@ -542,7 +544,7 @@ onBeforeUnmount(() => {
                 <span class="file-home__name"><strong>{{ file.name }}</strong>
                   <span v-if="file.favorite" class="file-home__favorite" aria-label="已收藏">★</span>
                 </span>
-                <span :id="`${pageId}-meta-${file.id}`" class="file-home__meta"><span>{{ displayType(file) }}</span><span>{{ formatFileSize(file.size) }}</span><span>{{ formatDate(file.importedAt) }}</span></span>
+                <span :id="`${pageId}-meta-${file.id}`" class="file-home__meta"><span>{{ fileExtensionLabel(file.name) }}</span><span>{{ formatFileSize(file.size) }}</span><span>{{ formatDate(file.importedAt) }}</span></span>
               </span>
               <span v-if="selecting" class="file-home__selected" aria-hidden="true">
                 <svg v-if="selectedIds.has(file.id)" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>
@@ -616,6 +618,14 @@ onBeforeUnmount(() => {
         </template>
         <div v-else-if="sheet === 'filter'" class="file-home__filters">
           <label>文件类型<select :value="scopedQuery.type" @change="applyQueryPatch({ type: $event.target.value })"><option v-for="[id, label] in TYPES" :key="id" :value="id">{{ label }}</option></select></label>
+          <label>导入时间<select :value="scopedQuery.importRange" @change="applyQueryPatch({ importRange: $event.target.value })"><option v-for="[id, label] in DATE_RANGES" :key="id" :value="id">{{ label }}</option></select></label>
+          <label v-if="orderedFolders.length">
+            浏览文件夹
+            <select :value="folderId ?? ''" @change="selectFolder($event.target.value || null)">
+              <option value="">整个保险库</option>
+              <option v-for="entry in orderedFolders" :key="entry.id" :value="entry.id">{{ entry.name }}</option>
+            </select>
+          </label>
           <label>排序方式<select :value="sortValue" @change="setSort($event.target.value)"><option v-for="[id, label] in SORTS" :key="id" :value="id">{{ label }}</option></select></label>
           <label class="file-home__toggle"><input type="checkbox" :checked="scopedQuery.favoriteOnly" @change="applyQueryPatch({ favoriteOnly: $event.target.checked })">仅显示收藏</label>
           <label>显示方式<select :value="viewMode" @change="setViewMode($event.target.value)">

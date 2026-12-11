@@ -1,23 +1,8 @@
 import { fileTypeCategory } from "../lib/fileFormat.js";
 import { matchesKeyword } from "../lib/fileBrowser.js";
+import { importedLocalDate, matchesImportRange } from "../lib/importDate.js";
 
 export const PHOTO_PAGE_SIZE = 60;
-
-function localDate(seconds) {
-  if (!Number.isSafeInteger(seconds) || seconds <= 0) return null;
-  const date = new Date(seconds * 1000);
-  return Number.isFinite(date.getTime()) && date.getFullYear() > 1970 ? date : null;
-}
-
-function matchesRange(date, range, now) {
-  if (!range || range === "all") return true;
-  if (!date) return false;
-  const year = date.getFullYear();
-  const currentYear = now.getFullYear();
-  if (range === "prior") return year === currentYear - 1;
-  if (year !== currentYear) return false;
-  return range === "year" || (range === "month" && date.getMonth() === now.getMonth());
-}
 
 /**
  * Filter the complete list before taking a page. Group the complete loaded
@@ -33,8 +18,8 @@ export function derivePhotoHome(files, filters = {}, loadedCount = PHOTO_PAGE_SI
     if (filters.favoriteOnly && !file.favorite) continue;
     if (filters.folderId && file.folderId !== filters.folderId) continue;
     if (filters.keyword && !matchesKeyword(file.name, filters.keyword)) continue;
-    const date = localDate(file.importedAt);
-    if (matchesRange(date, filters.range, now)) matching.push({ file, date });
+    const date = importedLocalDate(file.importedAt);
+    if (matchesImportRange(date, filters.range, now)) matching.push({ file, date });
   }
   matching.sort((left, right) =>
     (right.date?.getTime() ?? 0) - (left.date?.getTime() ?? 0) ||

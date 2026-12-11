@@ -3328,6 +3328,7 @@ onBeforeUnmount(() => {
     <FileDetailsDialog
       v-if="detailsState"
       :file="detailsState"
+      :ios="Boolean(iosTab)"
       @close="closeDetails"
     />
 

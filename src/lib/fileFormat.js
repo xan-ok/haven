@@ -57,6 +57,14 @@ export function fileTypeLabel(name) {
   return "文件";
 }
 
+/** iOS 文件浏览使用实际扩展名补足通用类型标签。 */
+export function fileExtensionLabel(name) {
+  const label = fileTypeLabel(name);
+  if (label !== "文件") return label;
+  const extension = typeof name === "string" ? name.match(/.+\.([a-z0-9]{1,8})$/i)?.[1] : null;
+  return extension?.toUpperCase() ?? label;
+}
+
 export function formatFileTime(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value <= 0) return "—";

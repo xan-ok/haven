@@ -80,6 +80,38 @@ test("搜索与类型筛选可以组合", () => {
   assert.deepEqual(ids(filterFiles(files, { keyword: "photo", type: "pdf" })), []);
 });
 
+test("导入时间筛选使用本地日历并能与文件夹、名称和类型联用", () => {
+  const now = new Date(2026, 11, 11, 10);
+  const unix = (year, month, day) => new Date(year, month, day).getTime() / 1000;
+  const folderId = "folder-a";
+  const archived = [
+    { id: "local-dec", name: "doc-a.pdf", importedAt: unix(2026, 11, 1), folderId },
+    { id: "other-folder", name: "doc-b.pdf", importedAt: unix(2026, 11, 2), folderId: "folder-b" },
+    { id: "nov", name: "doc-c.pdf", importedAt: unix(2026, 10, 30), folderId },
+    { id: "prior", name: "doc-d.pdf", importedAt: unix(2025, 11, 31), folderId },
+    { id: "unknown", name: "doc-e.pdf", importedAt: 0, folderId },
+    { id: "image", name: "doc-f.png", importedAt: unix(2026, 11, 1), folderId },
+  ];
+  const scoped = { folderId, keyword: "doc", type: "pdf" };
+  assert.deepEqual(ids(filterFiles(archived, { ...scoped, importRange: "month" }, now)), ["local-dec"]);
+  assert.deepEqual(ids(filterFiles(archived, { ...scoped, importRange: "year" }, now)), ["local-dec", "nov"]);
+  assert.deepEqual(ids(filterFiles(archived, { ...scoped, importRange: "prior" }, now)), ["prior"]);
+  assert.deepEqual(ids(filterFiles(archived, scoped, now)), ["local-dec", "nov", "prior", "unknown"]);
+});
+
+test("名称自然排序与实际文件类型排序支持双向且保留稳定次序", () => {
+  const entries = [
+    { id: "newer", name: "report10.PDF", importedAt: 900 },
+    { id: "proper-case", name: "Report2.pdf", importedAt: 800 },
+    { id: "tie", name: "report2.PDF", importedAt: 700 },
+    { id: "csv", name: "report1.csv", importedAt: 600 },
+  ];
+  assert.deepEqual(ids(sortFiles(entries, { key: "name", direction: "asc" })), ["csv", "proper-case", "tie", "newer"]);
+  assert.deepEqual(ids(sortFiles(entries, { key: "name", direction: "desc" })), ["newer", "proper-case", "tie", "csv"]);
+  assert.deepEqual(ids(sortFiles(entries, { key: "type", direction: "asc" })), ["csv", "newer", "proper-case", "tie"]);
+  assert.deepEqual(ids(sortFiles(entries, { key: "type", direction: "desc" })), ["newer", "proper-case", "tie", "csv"]);
+});
+
 test("导入时间排序：新到旧与旧到新", () => {
   assert.deepEqual(ids(sortFiles(files)), ["e", "f", "b", "d", "c", "a"]);
   assert.deepEqual(
@@ -125,7 +157,7 @@ test("排序与筛选都不修改输入数组", () => {
 });
 
 test("非法排序键回退到导入时间，非法方向按倒序处理", () => {
-  assert.deepEqual(ids(sortFiles(files, { key: "name", direction: "asc" })), [
+  assert.deepEqual(ids(sortFiles(files, { key: "unknown-key", direction: "asc" })), [
     "a",
     "d",
     "c",

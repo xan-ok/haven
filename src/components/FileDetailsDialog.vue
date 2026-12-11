@@ -1,14 +1,15 @@
 <script setup>
 import { computed } from "vue";
 import { NButton } from "naive-ui";
-import { fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
+import { fileExtensionLabel, fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
 
 const props = defineProps({
   file: { type: Object, required: true },
+  ios: Boolean,
 });
 defineEmits(["close"]);
 
-const typeLabel = computed(() => fileTypeLabel(props.file.name));
+const typeLabel = computed(() => (props.ios ? fileExtensionLabel : fileTypeLabel)(props.file.name));
 const sizeLabel = computed(() => formatFileSize(props.file.size));
 const timeLabel = computed(() => formatFileTime(props.file.importedAt));
 </script>
