@@ -3,8 +3,12 @@ mod backup;
 mod export_staging;
 mod export_txn;
 mod file_store;
+#[cfg(target_os = "ios")]
+mod ios_document_preview;
 mod ios_privacy;
 mod mobile_export;
+#[cfg(any(target_os = "ios", test))]
+mod office_package;
 mod restore;
 mod session;
 mod theme_store;
@@ -448,13 +452,21 @@ async fn unlock_vault(
 }
 
 #[tauri::command]
-async fn lock_vault(state: tauri::State<'_, AppState>) -> Result<VaultStatus, VaultError> {
+async fn lock_vault(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<VaultStatus, VaultError> {
     // 锁定需要等待进行中的任务退出，放到阻塞线程执行，避免占用主线程
     // （导入任务通过主线程派发进度事件，阻塞主线程会与锁定相互等待）。
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || state.lock())
+    #[cfg(target_os = "ios")]
+    {
+        ios_document_preview::reserve();
+        let _ = app.run_on_main_thread(ios_document_preview::close);
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || state.lock())
         .await
-        .map_err(|_| VaultError::internal())?
+        .map_err(|_| VaultError::internal())?;
+    #[cfg(not(target_os = "ios"))]
+    let _ = app;
+    result
 }
 
 /// 前端已经呈现正确界面后，才允许移除 iOS 原生遮罩。
@@ -681,6 +693,109 @@ async fn preview_video(
         .await
         .map_err(|_| VaultError::internal())??;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn preview_document(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<tauri::ipc::Response, VaultError> {
+    #[cfg(target_os = "ios")]
+    {
+        let lease = ios_privacy::session_change_ticket().ok_or_else(VaultError::not_unlocked)?;
+        let epoch = state.unlock_epoch();
+        let work = state.inner().clone();
+        let mut bytes = tauri::async_runtime::spawn_blocking(move || work.preview_document(id, false, |bytes, _| Ok(bytes)))
+            .await
+            .map_err(|_| VaultError::internal())??;
+        state.with_ios_privacy_status(|current_epoch, status| {
+            if status != "unlocked" || epoch != current_epoch
+                || ios_privacy::session_change_ticket() != Some(lease)
+            {
+                return Err(VaultError::not_unlocked());
+            }
+            Ok(tauri::ipc::Response::new(std::mem::take(&mut *bytes)))
+        }).ok_or_else(VaultError::lock_busy)?
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (state, id);
+        Err(VaultError::new("PREVIEW_UNSUPPORTED", "此平台暂不支持文档预览。"))
+    }
+}
+
+#[tauri::command]
+async fn preview_office_document(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<(), VaultError> {
+    #[cfg(target_os = "ios")]
+    {
+        if window.label() != "main" {
+            return Err(VaultError::not_unlocked());
+        }
+        let lease = ios_privacy::session_change_ticket().ok_or_else(VaultError::not_unlocked)?;
+        let epoch = state.unlock_epoch();
+        let request = ios_document_preview::reserve();
+        let work = state.inner().clone();
+        let staged = tauri::async_runtime::spawn_blocking(move || {
+            work.preview_document(id, true, |bytes, suffix| {
+                office_package::validate_package(&bytes, suffix)?;
+                if !ios_document_preview::is_current(request)
+                    || ios_privacy::session_change_ticket() != Some(lease)
+                    || work.unlock_epoch() != epoch
+                {
+                    return Err(VaultError::new("PREVIEW_CANCELLED", "预览已取消。"));
+                }
+                ios_document_preview::StagedPreview::new(&bytes, suffix).ok_or_else(VaultError::disk)
+            })
+        })
+        .await
+        .map_err(|_| VaultError::internal())??;
+        let (send, mut receive) = tauri::async_runtime::channel(1);
+        let state = state.inner().clone();
+        window
+            .with_webview(move |platform| {
+                let result = state.with_ios_privacy_status(|current_epoch, status| {
+                    if !ios_document_preview::is_current(request) {
+                        return Err(VaultError::new("PREVIEW_CANCELLED", "预览已取消。"));
+                    }
+                    if status != "unlocked" || epoch != current_epoch
+                        || ios_privacy::session_change_ticket() != Some(lease)
+                    {
+                        return Err(VaultError::not_unlocked());
+                    }
+                    if staged.present(platform) {
+                        Ok(())
+                    } else {
+                        Err(VaultError::new("PREVIEW_FAILED", "暂时无法打开系统预览。可以重试或导出文件。"))
+                    }
+                });
+                let _ = send.try_send(result.unwrap_or_else(|| Err(VaultError::lock_busy())));
+            })
+            .map_err(|_| VaultError::internal())?;
+        receive.recv().await.ok_or_else(VaultError::internal)?
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (window, state, id);
+        Err(VaultError::new("PREVIEW_UNSUPPORTED", "此平台暂不支持 Office 预览。"))
+    }
+}
+
+#[tauri::command]
+fn close_office_preview(app: tauri::AppHandle) -> Result<(), VaultError> {
+    #[cfg(target_os = "ios")]
+    {
+        ios_document_preview::reserve();
+        app.run_on_main_thread(ios_document_preview::close).map_err(|_| VaultError::internal())
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = app;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -958,6 +1073,9 @@ pub fn run() {
             // Register Session before lifecycle callbacks can capture an unlock epoch.
             #[cfg(target_os = "ios")]
             {
+                if !ios_document_preview::cleanup_stale() {
+                    eprintln!("haven: document preview startup cleanup failed");
+                }
                 if !ios_privacy::install(app.handle()) {
                     return Err("native privacy lifecycle unavailable".into());
                 }
@@ -1003,6 +1121,9 @@ pub fn run() {
             preview_thumbnail,
             preview_video,
             preview_pdf,
+            preview_document,
+            preview_office_document,
+            close_office_preview,
             export_file,
             delete_file,
             set_favorite,

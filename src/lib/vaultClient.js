@@ -164,6 +164,18 @@ export function previewPdf(id) {
   return vaultCommand("preview_pdf", { id });
 }
 
+export function previewDocument(id) {
+  return vaultCommand("preview_document", { id });
+}
+
+export function openOfficePreview(id) {
+  return vaultCommand("preview_office_document", { id });
+}
+
+export function closeOfficePreview() {
+  return vaultCommand("close_office_preview");
+}
+
 /** 系统保存对话框；取消时返回 null。 */
 export async function chooseSavePath(defaultName, title) {
   // iOS 插件使用 fileName 定位 Documents 下的实际源文件；桌面仍使用 defaultPath。

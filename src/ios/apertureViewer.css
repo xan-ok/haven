@@ -31,6 +31,7 @@
   overflow: hidden;
 }
 .aperture-viewer__stage--video,
+.aperture-viewer__stage--document,
 .aperture-viewer__stage--pdf {
   inset-block: calc(env(safe-area-inset-top) + 44px) calc(var(--viewer-footer) + clamp(64px, 4.25rem, 100px));
 }

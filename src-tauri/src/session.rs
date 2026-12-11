@@ -1082,6 +1082,35 @@ impl AppState {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    pub fn preview_document<T>(
+        &self,
+        id: String,
+        office: bool,
+        use_document: impl FnOnce(zeroize::Zeroizing<Vec<u8>>, &'static str) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        let (permit, key, vault_dir) = self.begin_task()?;
+        let _vault_lock = file_store::VaultLock::acquire_shared(&vault_dir)?;
+        let index = file_store::Index::load(&vault_dir, &key)?;
+        let entry = index
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| VaultError::new("FILE_NOT_FOUND", "找不到该文件。"))?;
+        let cancel = || permit.is_cancelled();
+        let document = match file_store::preview_document(&vault_dir, entry, &key, &cancel, office) {
+            Err(error) if error.code == "IMPORT_CANCELLED" => {
+                Err(VaultError::new("PREVIEW_CANCELLED", "预览已取消。"))
+            }
+            result => result,
+        }?;
+        let result = use_document(document.0, document.1)?;
+        if cancel() {
+            return Err(VaultError::new("PREVIEW_CANCELLED", "预览已取消。"));
+        }
+        Ok(result)
+    }
+
     /// 校验库内全部已有文件的完整性。
     pub fn verify_files(&self) -> Result<VerifyReport, VaultError> {
         let (permit, key, vault_dir) = self.begin_task()?;

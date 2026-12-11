@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import PdfPreview from "../components/PdfPreview.vue";
 import VideoPreview from "../components/VideoPreview.vue";
+import DocumentPreview from "./DocumentPreview.vue";
 import { clampPan, fitImage, gestureAction, gestureAxis, zoomAt } from "./viewerGesture.js";
 import "./apertureViewer.css";
 
@@ -480,6 +481,12 @@ onBeforeUnmount(() => {
           @played-duration="emit('duration', $event)"
         />
         <PdfPreview v-else-if="kind === 'pdf'" :key="item.id" :bytes="state.bytes" />
+        <DocumentPreview
+          v-else-if="kind === 'document'"
+          :item="item"
+          @locked="emit('close')"
+          @export="applyAction('export')"
+        />
       </template>
     </div>
 

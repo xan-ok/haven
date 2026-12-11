@@ -7,6 +7,7 @@ import VideoPreview from "./VideoPreview.vue";
 import PhotoHome from "../ios/PhotoHome.vue";
 import FileHome from "../ios/FileHome.vue";
 import ApertureViewer from "../ios/ApertureViewer.vue";
+import { documentPreviewType } from "../ios/documentPreview.js";
 import { fileTypeCategory, fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
 import { IOS_TABS } from "../lib/iosWorkspace.js";
 import { createFileDetails } from "../lib/fileDetails.js";
@@ -288,6 +289,7 @@ const viewerState = computed(() => ({
   image: previewState.value,
   video: videoState.value,
   pdf: pdfState.value,
+  document: { status: "ready" },
 })[viewerKind.value]);
 const viewerSourceRect = computed(() => {
   const context = iosViewer.value;
@@ -798,7 +800,8 @@ function mediaKind(file) {
   if (!file) return null;
   if (isPdfName(file.name)) return "pdf";
   if (isVideoName(file.name)) return "video";
-  return previewTypeFor(file.name) ? "image" : null;
+  if (previewTypeFor(file.name)) return "image";
+  return props.iosTab && documentPreviewType(file.name) ? "document" : null;
 }
 
 function iosRowButton(tab, id) {
@@ -883,6 +886,13 @@ function handleIosViewerAction(action) {
 }
 
 function handleFileClick(file) {
+  if (props.iosTab && documentPreviewType(file.name)) {
+    closeDetails();
+    preview.close();
+    pdfPreview.close();
+    videoPreview.close();
+    return;
+  }
   if (isPdfName(file.name)) {
     closeDetails();
     preview.close();

@@ -1161,6 +1161,42 @@ pub fn preview_pdf(
     Ok(std::mem::take(&mut *plain))
 }
 
+/// Authenticated, bounded document bytes for the iOS reader and Quick Look bridge.
+#[cfg(target_os = "ios")]
+pub fn preview_document(
+    vault_dir: &Path,
+    entry: &IndexEntry,
+    master_key: &[u8; 32],
+    cancel: &dyn Fn() -> bool,
+    office: bool,
+) -> Result<(Zeroizing<Vec<u8>>, &'static str), VaultError> {
+    let name = entry.name.to_ascii_lowercase();
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    let (limit, suffix) = match (office, extension) {
+        (true, Some("docx")) => (PREVIEW_MAX_BYTES, "docx"),
+        (true, Some("xlsx")) => (PREVIEW_MAX_BYTES, "xlsx"),
+        (true, Some("pptx")) => (PREVIEW_MAX_BYTES, "pptx"),
+        (false, Some("txt" | "md" | "markdown" | "csv" | "json" | "xml" | "rtf")) => (2 * 1024 * 1024, ""),
+        _ => return Err(preview_unsupported()),
+    };
+    if entry.size > limit {
+        return Err(VaultError::new("PREVIEW_TOO_LARGE", "文件超过此格式的预览上限，可以导出后阅读。"));
+    }
+    let path = ciphertext_path(vault_dir, &entry.id);
+    let mut file = match open_regular_file(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(file_missing()),
+        Err(_) => return Err(VaultError::vault_unavailable()),
+    };
+    let mut plain = Zeroizing::new(Vec::with_capacity(entry.size as usize));
+    let mut sink = |chunk: &[u8]| plain.extend_from_slice(chunk);
+    decrypt_stream(&mut file, entry, master_key, cancel, &mut sink)?;
+    if plain.len() as u64 != entry.size || (office && !plain.starts_with(b"PK\x03\x04")) {
+        return Err(VaultError::new("PREVIEW_INVALID", "无法读取文档，文件可能已损坏或受密码保护。"));
+    }
+    Ok((plain, suffix))
+}
+
 fn has_unsafe_display_chars(name: &str) -> bool {
     name.chars().any(|ch| {
         ch.is_control()
