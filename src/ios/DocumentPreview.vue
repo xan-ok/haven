@@ -1,20 +1,31 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
-import { closeOfficePreview, normalizeError, openOfficePreview, previewDocument } from "../lib/vaultClient.js";
+import { closeOfficePreview, normalizeError, openOfficePreview, previewDocument, previewWorkbook } from "../lib/vaultClient.js";
 import {
-  decodeDocument, documentPreviewType, isOfficeDocument, pageDocument, prettyJson, prettyXml,
+  decodeDocument, DocumentFormatError, documentPreviewType, isOfficeDocument, pageDocument, prettyJson, prettyXml,
   readCsv, readMarkdown, readRtf,
 } from "./documentPreview.js";
 
 const props = defineProps({ item: { type: Object, required: true } });
 const emit = defineEmits(["locked", "export"]);
 const type = computed(() => documentPreviewType(props.item.name));
-const office = computed(() => isOfficeDocument(type.value));
+const office = computed(() => isOfficeDocument(type.value) && type.value !== "xlsx");
 const state = shallowRef({ status: "idle" });
 const page = ref(0);
+const sheetIndex = ref(0);
 const viewport = ref(null);
-const pageCount = computed(() => state.value.pages?.length ?? Math.ceil((state.value.rows?.length ?? 0) / 30));
-const tableRows = computed(() => state.value.rows?.slice(page.value * 30, (page.value + 1) * 30));
+const sheetRows = computed(() => state.value.sheets?.[sheetIndex.value]?.rows);
+const pageCount = computed(() => state.value.pages?.length ?? Math.ceil((sheetRows.value?.length ?? state.value.rows?.length ?? 0) / 30));
+const tableRows = computed(() => {
+  const start = page.value * 30;
+  if (sheetRows.value) return sheetRows.value.slice(start, start + 30);
+  return state.value.rows?.slice(start, start + 30).map((cells, index) => ({ cells, number: start + index + 1 }));
+});
+const sheetColumns = computed(() => {
+  const count = sheetRows.value?.reduce((number, row) => Math.max(number, row.cells.length), 0) ?? 0;
+  return Array.from({ length: count }, (_, index) => index < 26
+    ? String.fromCharCode(65 + index) : "A" + String.fromCharCode(65 + index - 26));
+});
 let request = 0;
 let requestedOffice = false;
 
@@ -22,6 +33,7 @@ function release() {
   request += 1;
   state.value = { status: "idle" };
   page.value = 0;
+  sheetIndex.value = 0;
   if (requestedOffice) void closeOfficePreview().catch(() => {});
   requestedOffice = false;
 }
@@ -29,7 +41,8 @@ function release() {
 function fail(error) {
   const normalized = normalizeError(error);
   if (normalized.code === "NOT_UNLOCKED") emit("locked");
-  state.value = { status: "error", message: normalized.message || "无法读取此文档。" };
+  const message = error instanceof DocumentFormatError ? error.message : normalized.message;
+  state.value = { status: "error", message: message || "无法读取此文档。" };
 }
 
 async function loadText() {
@@ -37,6 +50,11 @@ async function loadText() {
   state.value = { status: "loading" };
   let bytes;
   try {
+    if (type.value === "xlsx") {
+      const workbook = await previewWorkbook(props.item.id);
+      if (ticket === request) state.value = { status: "ready", ...workbook };
+      return;
+    }
     const raw = await previewDocument(props.item.id);
     bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
     if (ticket !== request) return;
@@ -87,6 +105,12 @@ function changePage(delta) {
   viewport.value?.scrollTo({ top: 0, left: 0 });
 }
 
+function selectSheet(index) {
+  sheetIndex.value = index;
+  page.value = 0;
+  viewport.value?.scrollTo({ top: 0, left: 0 });
+}
+
 watch(() => [props.item.id, props.item.name], () => {
   release();
   if (!office.value) void loadText();
@@ -107,17 +131,27 @@ onBeforeUnmount(release);
       <button type="button" @click="showOffice">打开系统预览</button>
     </div>
     <template v-else-if="state.status === 'ready'">
+      <div v-if="state.sheets" class="document-preview__sheets" role="group" aria-label="工作表">
+        <button v-for="(sheet, index) in state.sheets" :key="index" type="button"
+          :aria-pressed="index === sheetIndex" @click="selectSheet(index)">{{ sheet.name }}</button>
+      </div>
       <p v-if="state.truncated" class="document-preview__limit" role="status">预览仅显示部分内容。可导出文件查看完整文档。</p>
       <nav v-if="pageCount > 1" class="document-preview__pager" aria-label="文档翻页">
         <button type="button" :disabled="page <= 0" @click="changePage(-1)">上一页</button>
         <span aria-live="polite">{{ page + 1 }} / {{ pageCount }}</span>
         <button type="button" :disabled="page >= pageCount - 1" @click="changePage(1)">下一页</button>
       </nav>
-      <table v-if="tableRows?.length" aria-label="CSV 数据" class="document-preview__table">
+      <table v-if="tableRows?.length" :aria-label="sheetRows ? '工作表数据' : 'CSV 数据'" class="document-preview__table">
+        <thead v-if="sheetColumns.length">
+          <tr>
+            <th scope="col">行</th>
+            <th v-for="heading in sheetColumns" :key="heading" scope="col">{{ heading }}</th>
+          </tr>
+        </thead>
         <tbody>
-          <tr v-for="(row, index) in tableRows" :key="index">
-            <th scope="row">{{ page * 30 + index + 1 }}</th>
-            <td v-for="(field, column) in row" :key="column">{{ field }}</td>
+          <tr v-for="row in tableRows" :key="row.number">
+            <th scope="row">{{ row.number }}</th>
+            <td v-for="column in (sheetRows ? sheetColumns.length : row.cells.length)" :key="column">{{ row.cells[column - 1] }}</td>
           </tr>
         </tbody>
       </table>
@@ -151,6 +185,9 @@ onBeforeUnmount(release);
 .document-preview__notice button { border: 1px solid var(--viewer-line); border-radius: 8px; margin: .25rem; }
 .document-preview__pager { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-block-end: 12px; }
 .document-preview__limit { color: var(--viewer-muted); font-size: .875rem; }
+.document-preview__sheets { display: flex; gap: 6px; overflow: auto; margin-block-end: 12px; }
+.document-preview__sheets button { border: 1px solid var(--viewer-line); border-radius: 8px; white-space: nowrap; }
+.document-preview__sheets button[aria-pressed="true"] { color: var(--viewer-accent); background: var(--viewer-surface); }
 .document-preview pre { max-inline-size: 100%; margin-block: 0 .75em; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .95rem; }
 .document-preview__text { font-family: ui-monospace, monospace; }
 .document-preview__table { border-collapse: collapse; font-variant-numeric: tabular-nums; }

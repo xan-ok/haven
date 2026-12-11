@@ -1,3 +1,5 @@
+export class DocumentFormatError extends Error {}
+
 const documentTypes = new Set(["txt", "md", "markdown", "csv", "json", "xml", "rtf", "docx", "xlsx", "pptx"]);
 const officeTypes = new Set(["docx", "xlsx", "pptx"]);
 
@@ -15,14 +17,14 @@ export function decodeDocument(bytes) {
   let encoding = "utf-8";
   if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = "utf-16le";
   if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = "utf-16be";
-  if (bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0 && bytes[3] === 0) throw new Error("暂不支持 UTF-32 文档。");
+  if (bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0 && bytes[3] === 0) throw new DocumentFormatError("暂不支持 UTF-32 文档。");
   let text;
   try {
     text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
   } catch {
-    throw new Error("无法识别文档编码。请导出，或将原文件转换为 UTF-8 后重新导入。");
+    throw new DocumentFormatError("无法识别文档编码。请导出，或将原文件转换为 UTF-8 后重新导入。");
   }
-  if (text.includes("\0")) throw new Error("文档包含无法读取的二进制内容。");
+  if (text.includes("\0")) throw new DocumentFormatError("文档包含无法读取的二进制内容。");
   return text;
 }
 
@@ -69,10 +71,10 @@ export function readCsv(text, rowLimit = 500, columnLimit = 64) {
       fieldStart = end + 1;
       closedQuote = false;
     } else if (closedQuote) {
-      throw new Error("CSV 字段的引号格式有误。");
+      throw new DocumentFormatError("CSV 字段的引号格式有误。");
     }
   }
-  if (quoted) throw new Error("CSV 字段缺少闭合引号。");
+  if (quoted) throw new DocumentFormatError("CSV 字段缺少闭合引号。");
   if (fieldStart !== end || row.length) {
     addField(end);
     rows.push(row);
@@ -118,7 +120,7 @@ export function prettyJson(text) {
   try {
     JSON.parse(text);
   } catch {
-    throw new Error("JSON 格式有误，无法格式化预览。");
+    throw new DocumentFormatError("JSON 格式有误，无法格式化预览。");
   }
   let indent = 0;
   let token = "";
@@ -145,7 +147,7 @@ export function prettyJson(text) {
 
 export function readRtf(text) {
   if (!/^\s*\{\\rtf\d/u.test(text))
-    throw new Error("无法读取 RTF 文档。");
+    throw new DocumentFormatError("无法读取 RTF 文档。");
   const hidden = new Set(["fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer", "fldinst", "generator"]);
   const stack = [];
   let state = { hidden: false, skip: 1 };
@@ -155,17 +157,17 @@ export function readRtf(text) {
   for (const match of text.trim().matchAll(/\\([a-z]+)(-?\d+)? ?|\\'([0-9a-f]{2})|\\([^a-z])|([{}])|([^{}\\]+)/giu)) {
     const [, control, number, hex, escaped, brace, literal] = match;
     if (brace === "{") {
-      if (stack.length >= 128) throw new Error("RTF 文档结构过于复杂。");
+      if (stack.length >= 128) throw new DocumentFormatError("RTF 文档结构过于复杂。");
       stack.push(state);
       state = { ...state };
       continue;
     }
     if (brace === "}") {
-      if (!stack.length) throw new Error("RTF 文档结构有误。");
+      if (!stack.length) throw new DocumentFormatError("RTF 文档结构有误。");
       state = stack.pop();
       continue;
     }
-    if (control === "bin") throw new Error("包含内嵌二进制内容的 RTF 暂不支持预览。");
+    if (control === "bin") throw new DocumentFormatError("包含内嵌二进制内容的 RTF 暂不支持预览。");
     if (escaped === "*" || hidden.has(control)) state.hidden = true;
     if (state.hidden) continue;
     if (control === "uc") state.skip = Math.min(8, Math.max(0, Number(number)));
@@ -181,9 +183,9 @@ export function readRtf(text) {
       output.push(chunk.slice(skipNext));
       skipNext = Math.max(0, skipNext - chunk.length);
     }
-    if (output.length > 150_000) throw new Error("RTF 文档结构过于复杂。");
+    if (output.length > 150_000) throw new DocumentFormatError("RTF 文档结构过于复杂。");
   }
-  if (stack.length) throw new Error("RTF 文档结构有误。");
+  if (stack.length) throw new DocumentFormatError("RTF 文档结构有误。");
   return output.join("");
 }
 
@@ -206,9 +208,9 @@ export function pageDocument(text, length = 20_000) {
 
 export function prettyXml(text) {
   // Never resolve external entities. Mixed content and explicit space rules are preserved.
-  if (/<!DOCTYPE\b/iu.test(text)) throw new Error("包含文档类型声明的 XML 暂不支持预览。");
+  if (/<!DOCTYPE\b/iu.test(text)) throw new DocumentFormatError("包含文档类型声明的 XML 暂不支持预览。");
   const xml = new DOMParser().parseFromString(text, "application/xml");
-  if (xml.getElementsByTagName("parsererror").length) throw new Error("XML 格式有误，无法预览。");
+  if (xml.getElementsByTagName("parsererror").length) throw new DocumentFormatError("XML 格式有误，无法预览。");
   if (xml.getElementsByTagName("*").length > 8_000) return text;
   function indent(element, depth) {
     if (depth >= 24 || element.hasAttribute("xml:space") || !element.children.length) return;

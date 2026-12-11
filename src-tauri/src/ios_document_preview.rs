@@ -47,7 +47,6 @@ impl StagedPreview {
     pub fn new(bytes: &[u8], extension: &str) -> Option<Self> {
         let suffix = match extension {
             "docx" => c"docx",
-            "xlsx" => c"xlsx",
             "pptx" => c"pptx",
             _ => return None,
         };

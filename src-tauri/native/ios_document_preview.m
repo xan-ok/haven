@@ -12,37 +12,80 @@ bool haven_document_preview_cleanup(void) {
     return [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSFileNoSuchFileError;
 }
 
-@interface HavenDocumentPreview : UIViewController <QLPreviewControllerDataSource, QLPreviewControllerDelegate>
+@class HavenDocumentNavigation;
+
+@interface HavenDocumentPreview : NSObject <QLPreviewControllerDataSource, QLPreviewControllerDelegate>
 @property(nonatomic, strong) NSURL *document;
-@property(nonatomic, strong) QLPreviewController *quickLook;
+@property(nonatomic, weak) QLPreviewController *quickLook;
+@property(nonatomic, weak) HavenDocumentNavigation *navigation;
+- (void)closePreview;
+- (void)discardPreview;
+- (void)watchScene:(UIWindowScene *)scene;
+@end
+
+@interface HavenDocumentNavigation : UINavigationController
+@property(nonatomic, strong) HavenDocumentPreview *previewOwner;
+@property(nonatomic, strong) UINavigationBar *havenBar;
+@end
+
+@implementation HavenDocumentNavigation
+- (void)setNavigationBarHidden:(BOOL)hidden animated:(BOOL)animated {
+    // Use Haven's control bar, so the system cannot add unsupported Share or Edit items.
+    [super setNavigationBarHidden:YES animated:NO];
+}
+
+- (void)setToolbarHidden:(BOOL)hidden animated:(BOOL)animated {
+    [super setToolbarHidden:YES animated:NO];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self setNavigationBarHidden:YES animated:NO];
+    [self setToolbarHidden:YES animated:NO];
+
+    UINavigationBar *bar = [[UINavigationBar alloc] init];
+    self.havenBar = bar;
+    UINavigationBarAppearance *appearance = [[UINavigationBarAppearance alloc] init];
+    [appearance configureWithOpaqueBackground];
+    appearance.backgroundColor = [UIColor colorWithRed:0.051 green:0.078 blue:0.102 alpha:1];
+    appearance.titleTextAttributes = @{NSForegroundColorAttributeName: UIColor.whiteColor};
+    bar.standardAppearance = appearance;
+    bar.scrollEdgeAppearance = appearance;
+    bar.tintColor = UIColor.whiteColor;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    UINavigationItem *item = [[UINavigationItem alloc] initWithTitle:@"只读预览"];
+    item.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain
+            target:self action:@selector(closeDocumentPreview)];
+    bar.items = @[item];
+    [self.view addSubview:bar];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [bar.heightAnchor constraintEqualToConstant:44],
+    ]];
+    self.topViewController.additionalSafeAreaInsets = UIEdgeInsetsMake(44, 0, 0, 0);
+}
+
+- (void)closeDocumentPreview {
+    [self.previewOwner closePreview];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.havenBar.superview == self.view) [self.view bringSubviewToFront:self.havenBar];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed) [self.previewOwner discardPreview];
+}
 @end
 
 static __weak HavenDocumentPreview *activePreview;
 
 @implementation HavenDocumentPreview
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"只读预览";
-    self.view.backgroundColor = UIColor.blackColor;
-    self.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closePreview)];
-    self.quickLook = [[QLPreviewController alloc] init];
-    self.quickLook.dataSource = self;
-    self.quickLook.delegate = self;
-    [self addChildViewController:self.quickLook];
-    UIView *preview = self.quickLook.view;
-    preview.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:preview];
-    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [preview.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [preview.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-        [preview.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [preview.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-    ]];
-    [self.quickLook didMoveToParentViewController:self];
-}
-
 - (void)watchScene:(UIWindowScene *)scene {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sceneDeactivated:)
         name:UISceneWillDeactivateNotification object:scene];
@@ -69,27 +112,25 @@ static __weak HavenDocumentPreview *activePreview;
 }
 
 - (void)closePreview {
-    self.view.hidden = YES;
+    HavenDocumentNavigation *navigation = self.navigation;
+    UIViewController *host = navigation.presentingViewController;
+    navigation.view.hidden = YES;
     [self discardPreview];
-    [self dismissViewControllerAnimated:NO completion:nil];
+    [host dismissViewControllerAnimated:NO completion:nil];
 }
 
-- (void)viewDidDisappear:(BOOL)animated {
-    [super viewDidDisappear:animated];
-    if (self.isBeingDismissed || self.navigationController.isBeingDismissed) [self discardPreview];
+- (void)previewControllerDidDismiss:(QLPreviewController *)controller {
+    [self discardPreview];
 }
 
 - (void)discardPreview {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     if (!self.document) return;
-    [self.quickLook willMoveToParentViewController:nil];
-    self.quickLook.dataSource = nil;
-    self.quickLook.delegate = nil;
-    [self.quickLook.view removeFromSuperview];
-    [self.quickLook removeFromParentViewController];
-    self.quickLook = nil;
     NSURL *directory = self.document.URLByDeletingLastPathComponent;
     self.document = nil;
+    self.quickLook.dataSource = nil;
+    self.quickLook.delegate = nil;
+    self.quickLook = nil;
     if (activePreview == self) activePreview = nil;
     [NSFileManager.defaultManager removeItemAtURL:directory error:NULL];
 }
@@ -148,7 +189,13 @@ bool haven_document_preview_open(void *webview, void *staged) {
         HavenDocumentPreview *preview = [[HavenDocumentPreview alloc] init];
         preview.document = url;
         [preview watchScene:scene];
-        UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:preview];
+        QLPreviewController *quickLook = [[QLPreviewController alloc] init];
+        quickLook.dataSource = preview;
+        quickLook.delegate = preview;
+        preview.quickLook = quickLook;
+        HavenDocumentNavigation *navigation = [[HavenDocumentNavigation alloc] initWithRootViewController:quickLook];
+        navigation.previewOwner = preview;
+        preview.navigation = navigation;
         navigation.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
         navigation.modalPresentationStyle = UIModalPresentationOverFullScreen;
         navigation.modalInPresentation = YES;

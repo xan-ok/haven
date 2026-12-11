@@ -168,6 +168,10 @@ export function previewDocument(id) {
   return vaultCommand("preview_document", { id });
 }
 
+export function previewWorkbook(id) {
+  return vaultCommand("preview_workbook", { id });
+}
+
 export function openOfficePreview(id) {
   return vaultCommand("preview_office_document", { id });
 }

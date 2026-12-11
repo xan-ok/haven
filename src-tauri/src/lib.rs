@@ -13,6 +13,8 @@ mod restore;
 mod session;
 mod theme_store;
 mod vault;
+#[cfg(any(target_os = "ios", test))]
+mod workbook_preview;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -725,6 +727,42 @@ async fn preview_document(
 }
 
 #[tauri::command]
+async fn preview_workbook(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<serde_json::Value, VaultError> {
+    #[cfg(target_os = "ios")]
+    {
+        let lease = ios_privacy::session_change_ticket().ok_or_else(VaultError::not_unlocked)?;
+        let epoch = state.unlock_epoch();
+        let work = state.inner().clone();
+        let workbook = tauri::async_runtime::spawn_blocking(move || {
+            work.preview_document(id, true, |bytes, suffix| {
+                if suffix != "xlsx" {
+                    return Err(VaultError::new("PREVIEW_UNSUPPORTED", "此文件不是 Excel 工作簿。"));
+                }
+                workbook_preview::preview(&bytes)
+            })
+        })
+        .await
+        .map_err(|_| VaultError::internal())??;
+        state.with_ios_privacy_status(|current_epoch, status| {
+            if status != "unlocked" || epoch != current_epoch
+                || ios_privacy::session_change_ticket() != Some(lease)
+            {
+                return Err(VaultError::not_unlocked());
+            }
+            serde_json::to_value(workbook).map_err(|_| VaultError::internal())
+        }).ok_or_else(VaultError::lock_busy)?
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (state, id);
+        Err(VaultError::new("PREVIEW_UNSUPPORTED", "此平台暂不支持工作簿预览。"))
+    }
+}
+
+#[tauri::command]
 async fn preview_office_document(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
@@ -741,6 +779,9 @@ async fn preview_office_document(
         let work = state.inner().clone();
         let staged = tauri::async_runtime::spawn_blocking(move || {
             work.preview_document(id, true, |bytes, suffix| {
+                if suffix == "xlsx" {
+                    return Err(VaultError::new("PREVIEW_UNSUPPORTED", "请在 Haven 中查看工作表。"));
+                }
                 office_package::validate_package(&bytes, suffix)?;
                 if !ios_document_preview::is_current(request)
                     || ios_privacy::session_change_ticket() != Some(lease)
@@ -1122,6 +1163,7 @@ pub fn run() {
             preview_video,
             preview_pdf,
             preview_document,
+            preview_workbook,
             preview_office_document,
             close_office_preview,
             export_file,

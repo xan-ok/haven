@@ -19,6 +19,11 @@ import {
 } from "../theme/storage.js";
 import { buildTokens, cssVariables } from "../theme/tokens.js";
 
+const iosSwatches = {
+  "haven-original": ["#98DBC5", "#111B23", "#1A2833", "#EDF3F4", "#334653"],
+  snow: ["#236B57", "#EDF1F2", "#F8FAF9", "#18262B", "#C9D5D7"],
+};
+
 const props = defineProps({
   show: { type: Boolean, default: false },
   ios: Boolean,
@@ -42,6 +47,14 @@ const errorText = ref("");
 const notice = ref("");
 
 function cardStyle(theme) {
+  if (props.ios) {
+    const [accent, background, surface, ink, line] = iosSwatches[theme.id];
+    return {
+      "--haven-accent": accent, "--haven-line": line, "--haven-ink": ink,
+      "--haven-surface": surface, "--haven-surface-solid": surface,
+      background,
+    };
+  }
   const tokens = buildTokens(theme);
   return {
     ...cssVariables(tokens),
@@ -50,6 +63,7 @@ function cardStyle(theme) {
 }
 
 function swatches(theme) {
+  if (props.ios) return iosSwatches[theme.id];
   return [
     theme.colors.primary,
     theme.colors.background,
@@ -115,8 +129,8 @@ async function handleApply(id) {
     const theme = await applyTheme(id);
     previewId.value = "";
     errorText.value = "";
-    notice.value = `已切换到「${theme.name}」。`;
-    message.success(`已应用「${theme.name}」主题。`);
+    notice.value = `已切换到「${themeName(theme)}」。`;
+    message.success(`已应用「${themeName(theme)}」主题。`);
   } catch (error) {
     previewId.value = "";
     const normalized = normalizeThemeError(error);
@@ -262,7 +276,7 @@ async function confirmDelete() {
                       使用中
                     </span>
                   </div>
-                  <p class="theme-card__desc">{{ theme.description }}</p>
+                  <p v-if="!ios" class="theme-card__desc">{{ theme.description }}</p>
                   <div class="theme-card__swatches" aria-hidden="true">
                     <span
                       v-for="color in swatches(theme)"
@@ -272,7 +286,7 @@ async function confirmDelete() {
                     ></span>
                   </div>
                   <div class="theme-card__actions">
-                    <n-button size="tiny" quaternary @click="previewId = theme.id">
+                    <n-button v-if="!ios" size="tiny" quaternary @click="previewId = theme.id">
                       预览
                     </n-button>
                     <n-button
