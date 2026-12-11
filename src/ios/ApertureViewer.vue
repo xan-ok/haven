@@ -19,6 +19,7 @@ const emit = defineEmits(["close", "step", "retry", "action", "duration"]);
 const viewer = ref(null);
 const stage = ref(null);
 const imagePlane = ref(null);
+const picture = ref(null);
 const actions = ref(null);
 const closeButton = ref(null);
 const actionsButton = ref(null);
@@ -32,15 +33,20 @@ const zoom = ref(1);
 const panControls = ref(false);
 const pan = ref({ x: 0, y: 0 });
 const drag = ref({ x: 0, y: 0 });
+const neighbors = ref({ previous: "", next: "" });
 const image = ref({ width: 0, height: 0 });
 const frame = ref({ width: 0, height: 0 });
 const fitted = computed(() => fitImage(image.value, frame.value));
 const canZoom = computed(() => props.kind === "image" && props.state.status === "ready" && !!fitted.value.width && !imageFailed.value);
+const gestureStyle = computed(() => {
+  const progress = Math.min(1, Math.max(0, drag.value.y) / Math.max(1, frame.value.height * .72));
+  return { "--viewer-shade": 1 - progress, "--viewer-reveal": Math.min(1, Math.max(0, -drag.value.y) / 96) };
+});
 const controlsVisible = computed(() => controls.value || !canZoom.value);
 const imageStyle = computed(() => ({
   width: fitted.value.width + "px",
   height: fitted.value.height + "px",
-  transform: `translate(${pan.value.x + drag.value.x}px, ${pan.value.y + drag.value.y}px) scale(${zoom.value})`,
+  transform: `translate(${pan.value.x}px, ${pan.value.y}px) scale(${zoom.value})`,
 }));
 
 let pointer = null;
@@ -53,6 +59,8 @@ let entryId = null;
 let initialViewport = null;
 let entered = false;
 let folds = [];
+let motion;
+let gestureGeneration = 0;
 
 function clearPress() {
   clearTimeout(pressTimer);
@@ -65,14 +73,19 @@ function clearTap() {
   tap = null;
 }
 
-function cancelPointer() {
+function cancelPointer(preserveDrag = false) {
   clearPress();
-  if (pointer && imagePlane.value?.hasPointerCapture(pointer.id)) imagePlane.value.releasePointerCapture(pointer.id);
+  const id = pointer?.id;
   pointer = null;
-  drag.value = { x: 0, y: 0 };
+  if (id !== undefined && imagePlane.value?.hasPointerCapture(id)) imagePlane.value.releasePointerCapture(id);
+  if (!preserveDrag) drag.value = { x: 0, y: 0 };
 }
 
 function cancelInput() {
+  gestureGeneration += 1;
+  motion?.cancel();
+  motion = null;
+  neighbors.value = { previous: "", next: "" };
   cancelPointer();
   clearTap();
 }
@@ -132,10 +145,57 @@ function moveImage(x, y) {
   pan.value = clampPan({ x: pan.value.x + x, y: pan.value.y + y }, zoom.value, fitted.value, frame.value);
 }
 
-function openActions() {
+function reducedMotion() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+async function settleDrag(action) {
+  const generation = ++gestureGeneration;
+  const start = drag.value;
+  const end = {
+    x: action === "next" ? -frame.value.width : action === "previous" ? frame.value.width : 0,
+    y: action === "close" ? frame.value.height : 0,
+  };
+  const duration = action ? 180 : 210;
+  if (action === "actions") {
+    openActions(Math.max(0, -start.y));
+    return;
+  }
+  if (picture.value && !reducedMotion()) {
+    motion = picture.value.animate(
+      [start, end].map(({ x, y }) => ({ transform: `translate(${x}px, ${y}px)` })),
+      { duration, easing: "cubic-bezier(.19,.79,.29,1)", fill: "forwards" },
+    );
+    drag.value = end;
+    try { await motion.finished; } catch { return; }
+  }
+  if (!mounted || generation !== gestureGeneration) return;
+  if (action === "close") {
+    closing.value = true;
+    viewer.value?.close();
+    emit("close");
+    return;
+  }
+  motion?.cancel();
+  motion = null;
+  drag.value = { x: 0, y: 0 };
+  if (action === "next" || action === "previous") {
+    step(action === "next" ? 1 : -1);
+  }
+}
+
+function openActions(reveal = 0) {
   if (!mounted || closing.value) return;
   cancelInput();
-  if (actions.value && !actions.value.open) actions.value.showModal();
+  if (!actions.value || actions.value.open) return;
+  actions.value.showModal();
+  if (reveal && !reducedMotion()) {
+    const remaining = Math.max(0, actions.value.offsetHeight - reveal);
+    actions.value.animate(
+      [{ transform: `translateY(${remaining}px)` }, { transform: "translateY(0)" }],
+      { duration: 200, easing: "ease-out" },
+    );
+  }
 }
 
 function closeActions(restoreFocus = true) {
@@ -227,12 +287,24 @@ function lostPointerCapture(event) {
   if (event.pointerId === pointer?.id) cancelInput();
 }
 
+function visibleNeighborThumbnails() {
+  const id = CSS.escape(props.item.id);
+  const tile = document.querySelector(`[data-photo-id="${id}"]`);
+  if (!tile) return { previous: "", next: "" };
+  const tiles = Array.from(tile.closest(".photo-home")?.querySelectorAll("[data-photo-id]") ?? []);
+  const index = tiles.indexOf(tile);
+  return {
+    previous: tiles[index - 1]?.querySelector("img")?.currentSrc ?? "",
+    next: tiles[index + 1]?.querySelector("img")?.currentSrc ?? "",
+  };
+}
+
 function pointerDown(event) {
   if (!event.isPrimary) {
     cancelInput();
     return;
   }
-  if (event.button !== 0 || closing.value || !canZoom.value || actions.value?.open) return;
+  if (event.button !== 0 || motion || closing.value || !canZoom.value || actions.value?.open) return;
   const bounds = imagePlane.value.getBoundingClientRect();
   if (event.clientX < bounds.left || event.clientX > bounds.right) return;
   pointer = {
@@ -241,12 +313,14 @@ function pointerDown(event) {
     y: event.clientY,
     time: event.timeStamp,
     axis: null,
+    samples: [{ x: event.clientX, y: event.clientY, time: event.timeStamp }],
     moved: false,
     pan: { ...pan.value },
   };
   event.currentTarget.setPointerCapture(event.pointerId);
   if (zoom.value !== 1) return;
-  pressTimer = setTimeout(openActions, 480);
+  neighbors.value = visibleNeighborThumbnails();
+  pressTimer = setTimeout(() => openActions(), 480);
 }
 
 function pointerMove(event) {
@@ -264,27 +338,35 @@ function pointerMove(event) {
     }
     return;
   }
+  const now = event.timeStamp;
+  pointer.samples = pointer.samples.filter(sample => now - sample.time <= 110);
+  pointer.samples.push({ x: event.clientX, y: event.clientY, time: now });
   pointer.axis ||= gestureAxis(dx, dy);
-  if (pointer.axis === "horizontal") drag.value = { x: Math.sign(dx) * Math.min(Math.abs(dx) * 0.36, 72), y: 0 };
-  if (pointer.axis === "vertical") drag.value = { x: 0, y: Math.sign(dy) * Math.min(Math.abs(dy) * 0.28, 56) };
+  if (pointer.axis === "horizontal") {
+    const boundary = dx < 0 ? props.index >= props.count - 1 : props.index <= 0;
+    drag.value = { x: boundary ? dx / (1 + Math.abs(dx) / 56) : dx, y: 0 };
+  }
+  if (pointer.axis === "vertical") drag.value = { x: 0, y: dy >= 0 ? dy : dy / (1 + Math.abs(dy) / 170) };
 }
 
 function pointerUp(event) {
   if (event.pointerId !== pointer?.id) return;
   const current = pointer;
-  cancelPointer();
+  cancelPointer(true);
   const dx = event.clientX - current.x;
   const dy = event.clientY - current.y;
   if (current.moved || Math.hypot(dx, dy) > 9) {
     clearTap();
     if (zoom.value !== 1) return;
-    const action = gestureAction(current.axis || gestureAxis(dx, dy), dx, dy, event.timeStamp - current.time, frame.value);
-    if (action === "next") step(1);
-    if (action === "previous") step(-1);
-    if (action === "close") void requestClose();
-    if (action === "actions") openActions();
+    const recent = current.samples.find(sample => event.timeStamp - sample.time <= 110);
+    const ms = recent ? Math.max(16, event.timeStamp - recent.time) : 1;
+    const velocity = recent ? { x: (event.clientX - recent.x) / ms, y: (event.clientY - recent.y) / ms } : { x: 0, y: 0 };
+    let action = gestureAction(current.axis || gestureAxis(dx, dy), dx, dy, event.timeStamp - current.time, frame.value, velocity);
+    if ((action === "next" && props.index >= props.count - 1) || (action === "previous" && props.index <= 0)) action = null;
+    void settleDrag(action);
     return;
   }
+  drag.value = { x: 0, y: 0 };
   const point = { x: event.clientX, y: event.clientY };
   if (tap && Math.hypot(point.x - tap.x, point.y - tap.y) < 32) {
     clearTap();
@@ -345,6 +427,7 @@ onBeforeUnmount(() => {
   <dialog
     ref="viewer"
     class="aperture-viewer"
+    :style="gestureStyle"
     aria-label="媒体预览"
     @cancel.prevent="requestClose"
     @keydown="onViewerKey"
@@ -359,6 +442,7 @@ onBeforeUnmount(() => {
       </div>
       <template v-else-if="state.status === 'ready'">
         <template v-if="kind === 'image'">
+          <div ref="picture" class="aperture-viewer__picture" :style="{ transform: `translate(${drag.x}px, ${drag.y}px)` }">
           <img
             :key="state.url"
             class="aperture-viewer__image"
@@ -369,6 +453,12 @@ onBeforeUnmount(() => {
             @load="imageLoaded"
             @error="imageFailed = true"
           >
+            <img v-if="neighbors.previous" class="aperture-viewer__neighbor aperture-viewer__neighbor--previous"
+              :src="neighbors.previous" alt="" aria-hidden="true" draggable="false">
+            <img v-if="neighbors.next" class="aperture-viewer__neighbor aperture-viewer__neighbor--next"
+              :src="neighbors.next" alt="" aria-hidden="true" draggable="false">
+          </div>
+          <div class="aperture-viewer__action-peek" aria-hidden="true">文件操作</div>
           <div
             ref="imagePlane"
             class="aperture-viewer__gesture-plane"
@@ -376,7 +466,7 @@ onBeforeUnmount(() => {
             @pointerdown="pointerDown"
             @pointermove="pointerMove"
             @pointerup="pointerUp"
-            @pointercancel="cancelInput"
+            @pointercancel="cancelPointer(true); void settleDrag(null)"
             @lostpointercapture="lostPointerCapture"
             @contextmenu.prevent
           ></div>
@@ -426,11 +516,11 @@ onBeforeUnmount(() => {
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg>
               上一项
             </button>
-            <button ref="closeButton" type="button" autofocus :disabled="closing" @click="requestClose">
+            <button ref="closeButton" type="button" class="ios-touch-focus" autofocus :disabled="closing" @click="requestClose">
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
               关闭
             </button>
-            <button ref="actionsButton" type="button" :disabled="closing" aria-haspopup="dialog" @click="openActions">
+            <button ref="actionsButton" type="button" :disabled="closing" aria-haspopup="dialog" @click="openActions()">
               <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
               操作
             </button>
@@ -466,7 +556,7 @@ onBeforeUnmount(() => {
             <h2 id="aperture-viewer-actions">文件操作</h2>
             <p>{{ item.name }}</p>
           </div>
-          <button type="button" autofocus @click="closeActions()">返回预览</button>
+          <button type="button" class="ios-touch-focus" autofocus @click="closeActions()">返回预览</button>
         </header>
         <button type="button" :disabled="busyFavorite" @click="applyAction('favorite')">
           {{ item.favorite ? '取消收藏' : '收藏' }}

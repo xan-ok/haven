@@ -33,3 +33,13 @@ test("Viewer fits both axes and only pans where the enlarged image exceeds the c
 test("Viewer double tap keeps the point under the finger before clamping", () => {
   assert.deepEqual(zoomAt({ x: 40, y: -80 }, { x: 0, y: 0 }, 1, 2.5), { x: -60, y: 120 });
 });
+
+
+test("recent directional velocity can trigger a release without treating a stopped drag as a fling", () => {
+  const frame = { width: 390, height: 690 };
+  assert.equal(gestureAction("horizontal", -45, 0, 440, frame, { x: -0.8, y: 0 }), "next");
+  assert.equal(gestureAction("horizontal", -45, 0, 80, frame, { x: 0, y: 0 }), null);
+  assert.equal(gestureAction("horizontal", -45, 0, 80, frame, { x: 0.9, y: 0 }), null);
+  assert.equal(gestureAction("vertical", 0, 60, 440, frame, { x: 0, y: 0.9 }), "close");
+  assert.equal(gestureAction("vertical", 0, -40, 440, frame, { x: 0, y: -0.8 }), "actions");
+});

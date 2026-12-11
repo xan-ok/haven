@@ -16,14 +16,16 @@ test("only the native iOS platform selects the mobile entry", () => {
   assert.equal(isIosPlatform(null), false);
 });
 
-test("three destinations restore their own scroll in the same unlock session", () => {
+test("four destinations restore their own scroll in the same unlock session", () => {
   const nav = createIosNavigation();
-  assert.deepEqual(IOS_TABS.map(({ id }) => id), ["photos", "files", "settings"]);
+  assert.deepEqual(IOS_TABS.map(({ id }) => id), ["photos", "files", "search", "settings"]);
   assert.deepEqual(nav.select("files", 90), { tab: "files", offset: 0 });
   assert.deepEqual(nav.select("settings", 50), { tab: "settings", offset: 0 });
   assert.deepEqual(nav.select("photos", 12), { tab: "photos", offset: 90 });
   assert.deepEqual(nav.select("files", 91), { tab: "files", offset: 50 });
-  assert.equal(nav.select("search", 1), null);
+  assert.deepEqual(nav.select("search", 1), { tab: "search", offset: 0 });
+  assert.deepEqual(nav.select("files", 33), { tab: "files", offset: 1 });
+  assert.deepEqual(nav.select("search", 77), { tab: "search", offset: 33 });
   assert.equal(nav.select("unknown", 1), null);
 });
 

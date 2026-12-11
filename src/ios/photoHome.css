@@ -376,3 +376,18 @@
 
 .photo-home__folder { display: flex; border-top: 1px solid var(--photo-line); }
 .photo-home__folder button:first-child { flex: 1; text-align: left; overflow-wrap: anywhere; }
+
+.photo-home__filter-fields, .photo-home__filter-values { display: grid; gap: 4px; }
+.photo-home__filter-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  min-width: 0;
+  text-align: start;
+}
+.photo-home__filter-value strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.photo-home__filter-fields .photo-home__filter-value strong { text-align: end; }
+.photo-home__filter-value[aria-pressed="true"] { color: var(--photo-accent); }
+.photo-home__filter-footer { margin-block: 8px 12px; }

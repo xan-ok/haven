@@ -51,6 +51,21 @@ const searchDraft = ref("");
 const searchInput = ref(null);
 const sheet = ref("");
 const itemId = ref(null);
+const filterPicker = ref(null);
+const filterOpener = ref(null);
+
+function openFilterPicker(field, event) {
+  filterOpener.value = event.currentTarget;
+  filterPicker.value = field;
+  nextTick(() => dialog.value?.querySelector("#photo-home-sheet-title")?.focus({ preventScroll: true }));
+}
+
+function closeFilterPicker() {
+  filterPicker.value = null;
+  const button = filterOpener.value;
+  filterOpener.value = null;
+  nextTick(() => button?.focus({ preventScroll: true }));
+}
 const thumbnailState = ref({});
 const keyboardOffset = ref(0);
 
@@ -295,7 +310,9 @@ function openSheet(name, file) {
 }
 
 function closeSheet() {
+  filterOpener.value = null;
   dialog.value?.close();
+  filterPicker.value = null;
   sheet.value = "";
   itemId.value = null;
 }
@@ -550,13 +567,13 @@ onBeforeUnmount(() => {
       class="photo-home__sheet"
       aria-labelledby="photo-home-sheet-title"
       :style="{ '--photo-keyboard-offset': keyboardOffset + 'px' }"
-      @cancel.prevent="closeSheet"
+      @cancel.prevent="filterPicker ? closeFilterPicker() : closeSheet()"
       @click.self="closeSheet"
     >
       <div class="photo-home__sheet-inner">
         <div class="photo-home__sheet-head">
-          <h2 id="photo-home-sheet-title">{{ sheetTitle }}</h2>
-          <button type="button" class="photo-home__quiet" :autofocus="sheet !== 'search'" @click="closeSheet">取消</button>
+          <h2 id="photo-home-sheet-title" tabindex="-1" :autofocus="sheet !== 'search'">{{ filterPicker === "folderId" ? "选择文件夹" : filterPicker === "monthKey" ? "选择月份" : sheetTitle }}</h2>
+          <button type="button" class="photo-home__quiet ios-touch-focus" @click="filterPicker ? closeFilterPicker() : closeSheet()">取消</button>
         </div>
         <form v-if="sheet === 'search'" class="photo-home__search-form" @submit.prevent="applySearch(searchDraft)">
           <label for="photo-home-keyword">照片或视频名称</label>
@@ -571,7 +588,7 @@ onBeforeUnmount(() => {
             @click="jumpToMonth(date)">{{ date.label }}</button>
         </template>
         <template v-else-if="sheet === 'filter'">
-          <fieldset>
+          <fieldset v-show="!filterPicker">
             <legend>媒体类型</legend>
             <div class="photo-home__choices">
               <label v-for="[value, label] in MEDIA" :key="value">
@@ -579,7 +596,7 @@ onBeforeUnmount(() => {
               </label>
             </div>
           </fieldset>
-          <fieldset>
+          <fieldset v-show="!filterPicker">
             <legend>导入时间</legend>
             <div class="photo-home__choices">
               <label v-for="[value, label] in RANGES" :key="value">
@@ -587,30 +604,34 @@ onBeforeUnmount(() => {
               </label>
             </div>
           </fieldset>
-          <label class="photo-home__option">
+          <label v-show="!filterPicker" class="photo-home__option">
             <input v-model="draft.favoriteOnly" type="checkbox">仅显示已收藏
           </label>
-          <label class="photo-home__folder-filter">
-            文件夹
-            <select v-model="draft.folderId">
-              <option :value="null">全部文件夹</option>
-              <option v-for="item in folders" :key="item.id" :value="item.id">{{ item.name }}</option>
-            </select>
-          </label>
-          <label class="photo-home__folder-filter">
-            月份
-            <select v-model="draft.monthKey">
-              <option :value="null">全部月份</option>
-              <option v-for="date in draftMonths" :key="date.key" :value="date.key">{{ date.label }}</option>
-            </select>
-          </label>
-          <div class="photo-home__sheet-foot">
-            <button type="button" class="photo-home__quiet" @click="draft = { ...DEFAULT_FILTER, keyword: filters.keyword }">重置</button>
-            <button type="button" class="photo-home__import" @click="applyFilters">应用筛选</button>
+          <div v-show="!filterPicker" class="photo-home__filter-fields">
+            <button type="button" class="photo-home__filter-value" @click="openFilterPicker('folderId', $event)">
+              <span>文件夹</span><strong>{{ folders.find(item => item.id === draft.folderId)?.name ?? "全部文件夹" }}</strong><span aria-hidden="true">›</span>
+            </button>
+            <button type="button" class="photo-home__filter-value" @click="openFilterPicker('monthKey', $event)">
+              <span>月份</span><strong>{{ draftMonths.find(date => date.key === draft.monthKey)?.label ?? "全部月份" }}</strong><span aria-hidden="true">›</span>
+            </button>
+            <div class="photo-home__sheet-foot photo-home__filter-footer">
+              <button type="button" class="photo-home__quiet" @click="draft = { ...DEFAULT_FILTER, keyword: filters.keyword }">重置</button>
+              <button type="button" class="photo-home__import" @click="applyFilters">应用筛选</button>
+            </div>
           </div>
-          <button type="button" class="photo-home__sheet-row" @click="closeSheet(); openSheet('folders')">管理文件夹</button>
-          <button type="button" class="photo-home__sheet-row" :disabled="selectionBusy || !timeline.items.length" @click="choosePhotos">选择照片</button>
-          <button type="button" class="photo-home__sheet-row" @click="closeSheet(); emit('lock')">锁定保险库</button>
+          <div v-if="filterPicker" class="photo-home__filter-values" aria-label="可选项目">
+            <button v-for="choice in (filterPicker === 'folderId'
+              ? [{ id: null, name: '全部文件夹' }, ...folders]
+              : [{ id: null, name: '全部月份' }, ...draftMonths.map(date => ({ id: date.key, name: date.label }))])"
+              :key="choice.id ?? 'all'" type="button" class="photo-home__sheet-row photo-home__filter-value"
+              :aria-pressed="draft[filterPicker] === choice.id"
+              @click="draft[filterPicker] = choice.id; closeFilterPicker()">
+              <strong>{{ choice.name }}</strong><span v-if="draft[filterPicker] === choice.id" aria-hidden="true">✓</span>
+            </button>
+          </div>
+          <button v-show="!filterPicker" type="button" class="photo-home__sheet-row" @click="closeSheet(); openSheet('folders')">管理文件夹</button>
+          <button v-show="!filterPicker" type="button" class="photo-home__sheet-row" :disabled="selectionBusy || !timeline.items.length" @click="choosePhotos">选择照片</button>
+          <button v-show="!filterPicker" type="button" class="photo-home__sheet-row" @click="closeSheet(); emit('lock')">锁定保险库</button>
         </template>
         <template v-else-if="sheet === 'folders'">
           <button type="button" class="photo-home__sheet-row" :aria-pressed="!filters.folderId" @click="selectFolder(null)">全部文件夹</button>

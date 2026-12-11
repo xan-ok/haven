@@ -571,6 +571,6 @@ onBeforeUnmount(() => {
 
     <div v-if="ios" v-show="showTabs && apertureScreen" id="ios-task-dock"></div>
     <IosTabBar v-if="showTabs" :active="iosTab" @select="selectIosTab" />
-    <ThemeCenter v-model:show="themeCenterOpen" />
+    <ThemeCenter v-model:show="themeCenterOpen" :ios="ios" />
   </main>
 </template>

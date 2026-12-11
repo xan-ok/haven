@@ -207,7 +207,7 @@
   flex: none;
   z-index: 5;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   border-top: 1px solid var(--ios-line);
   background: var(--ios-surface);
@@ -263,4 +263,15 @@
     animation: none;
     transition: none;
   }
+}
+
+.ios-shell[data-keyboard-nav="false"] .ios-touch-focus:focus,
+.ios-shell[data-keyboard-nav="false"] .file-home__sheet-head > button:focus {
+  outline: none;
+}
+.ios-shell .ios-touch-focus:active,
+.ios-shell .file-home__sheet-head > button:active { background: var(--haven-accent-soft); }
+.ios-shell .ios-tabs button { min-height: 44px; }
+.ios-shell .ios-tabs button[aria-current="page"] {
+  box-shadow: inset 0 2px currentColor;
 }

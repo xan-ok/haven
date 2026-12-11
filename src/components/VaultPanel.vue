@@ -151,7 +151,7 @@ const iosImportDialog = ref(null);
 const iosImportReceiptDialog = ref(null);
 const iosImportChoosing = ref(false);
 const iosPhotoHome = ref(null);
-const iosFileHome = ref(null);
+const iosFileHomes = ref([]);
 const mobile = ref(Boolean(props.iosTab));
 const dropState = ref({ active: false, count: 0 });
 const viewMode = ref("list");
@@ -222,7 +222,8 @@ const iosViewer = ref(null);
 let pendingViewerFocus = null;
 const iosSettings = computed(() => props.iosTab === "settings");
 const iosPhotos = computed(() => props.iosTab === "photos");
-const iosFiles = computed(() => props.iosTab === "files");
+const iosFileTabs = ["files", "search"];
+const iosFiles = computed(() => iosFileTabs.includes(props.iosTab));
 const pauseIosThumbnails = computed(() => iosImportChoosing.value || importing.value || moveState.value.open);
 const iosAperture = computed(() => iosPhotos.value || iosFiles.value);
 const iosImportDisabled = computed(() => backupInFlight.value || iosImportChoosing.value);
@@ -801,8 +802,11 @@ function mediaKind(file) {
 }
 
 function iosRowButton(tab, id) {
-  const selector = tab === "photos" ? "data-photo-id" : "data-file-id";
-  return document.querySelector(`[${selector}="${CSS.escape(id)}"] button`);
+  const item = CSS.escape(id);
+  const selector = tab === "photos"
+    ? `[data-photo-id="${item}"]`
+    : `[data-browser-tab="${CSS.escape(tab)}"] [data-file-id="${item}"]`;
+  return document.querySelector(`${selector} button`);
 }
 
 function handleIosFileClick(file, context = {}) {
@@ -1486,7 +1490,7 @@ async function waitForIosThumbnailReads() {
   await nextTick();
   await Promise.all([
     iosPhotoHome.value?.waitForThumbnailReads(),
-    iosFileHome.value?.waitForThumbnailReads(),
+    ...iosFileHomes.value.map((home) => home.waitForThumbnailReads()),
   ]);
 }
 
@@ -2318,13 +2322,15 @@ onBeforeUnmount(() => {
     />
 
     <FileHome
-      v-if="iosTab"
-      ref="iosFileHome"
+      v-for="tab in iosTab ? iosFileTabs : []"
+      v-show="iosTab === tab"
+      :key="tab"
+      ref="iosFileHomes"
       :pause-thumbnails="pauseIosThumbnails"
-      v-show="iosFiles"
+      :search-mode="tab === 'search'"
       :files="files"
       :folders="folders"
-      :active="iosFiles"
+      :active="iosTab === tab"
       :loading="listState.loading"
       :error="listState.error?.code !== 'NOT_UNLOCKED' ? listState.error?.message : undefined"
       :importing="importing"
@@ -2332,13 +2338,13 @@ onBeforeUnmount(() => {
       :selected-ids="selectionState.idSet"
       :selection-busy="iosSelectionBusy"
       :highlighted="highlighted"
-      @active-ids="reconcileIosSelection('files', $event)"
+      @active-ids="reconcileIosSelection(tab, $event)"
       @import="openIosImportDialog"
       @lock="handleLock"
       @retry="refresh()"
       @open="handleIosFileClick"
       @select="handleToggleSelect"
-      @select-loaded="selectLoadedIosFiles('files', $event)"
+      @select-loaded="selectLoadedIosFiles(tab, $event)"
       @clear-selection="selection.clear()"
       @batch-move="requestBatchMove"
       @batch-delete="requestBatchDelete"

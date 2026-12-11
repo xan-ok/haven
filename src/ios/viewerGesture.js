@@ -9,15 +9,15 @@ export function gestureAxis(dx, dy) {
   return null;
 }
 
-export function gestureAction(axis, dx, dy, elapsed, frame) {
+export function gestureAction(axis, dx, dy, elapsed, frame, velocity = null) {
   if (axis === "horizontal") {
     const distance = Math.abs(dx);
-    const fling = distance >= 40 && elapsed > 0 && elapsed <= 260 && distance / elapsed >= 0.65;
+    const fling = distance >= 40 && (velocity ? velocity.x * Math.sign(dx) >= 0.65 : elapsed > 0 && elapsed <= 260 && distance / elapsed >= 0.65);
     if (distance >= frame.width * 0.2 || fling) return dx < 0 ? "next" : "previous";
   }
   if (axis === "vertical") {
-    if (dy >= frame.height * 0.25) return "close";
-    if (dy <= -64) return "actions";
+    if (dy >= frame.height * 0.25 || (dy >= 55 && velocity?.y >= .8)) return "close";
+    if (dy <= -64 || (dy <= -36 && velocity?.y <= -.7)) return "actions";
   }
   return null;
 }

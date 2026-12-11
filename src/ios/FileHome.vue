@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ApertureTaskDock from "./ApertureTaskDock.vue";
-import { applyQuery, countFilesByFolder, DEFAULT_QUERY } from "../lib/fileBrowser.js";
+import { applyQuery, countFilesByFolder, DEFAULT_QUERY, normalizeKeyword } from "../lib/fileBrowser.js";
 import { fileTypeCategory, fileTypeLabel, formatFileSize } from "../lib/fileFormat.js";
 import { createThumbnailController } from "../lib/thumbnailController.js";
 import { previewThumbnail } from "../lib/vaultClient.js";
@@ -10,6 +10,7 @@ import "./fileHome.css";
 
 const props = defineProps({
   active: Boolean,
+  searchMode: Boolean,
   pauseThumbnails: Boolean,
   files: { type: Array, required: true },
   folders: { type: Array, required: true },
@@ -56,14 +57,19 @@ const viewMode = ref("list");
 const keyboardOffset = ref(0);
 const thumbnailState = ref({});
 const peekIds = ref([]);
-const heading = computed(() => selecting.value ? `已选 ${props.selectedIds.size} 项` : "文件");
+const pageId = computed(() => props.searchMode ? "file-search" : "file-home");
+const searchPending = computed(() => props.searchMode && !normalizeKeyword(scopedQuery.value.keyword));
+const heading = computed(() => {
+  if (selecting.value) return `已选 ${props.selectedIds.size} 项`;
+  return props.searchMode ? "搜索" : "文件";
+});
 const folder = computed(() => props.folders.find(({ id }) => id === folderId.value));
 const orderedFolders = computed(() => [...props.folders].sort((a, b) =>
   a.name.localeCompare(b.name, "zh-CN", { numeric: true }) || a.id.localeCompare(b.id)
 ));
 const byId = computed(() => new Map(props.files.map((file) => [file.id, file])));
 const folderCounts = computed(() => countFilesByFolder(props.files));
-const matched = computed(() => applyQuery(props.files, {
+const matched = computed(() => searchPending.value ? [] : applyQuery(props.files, {
   ...scopedQuery.value,
   folderId: wholeVault.value ? null : folderId.value,
 }));
@@ -286,11 +292,12 @@ function applyQueryPatch(patch, whole = wholeVault.value) {
 }
 
 function applySearch() {
-  closeSheet();
+  if (!props.searchMode) closeSheet();
   applyQueryPatch({ keyword: draftKeyword.value }, draftWholeVault.value);
 }
 
 function clearFilters() {
+  if (props.searchMode) draftKeyword.value = "";
   applyQueryPatch({ keyword: "", favoriteOnly: false, type: "all" }, false);
 }
 
@@ -447,11 +454,17 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="file-home">
+  <div ref="root" class="file-home" :data-browser-tab="searchMode ? 'search' : 'files'">
     <header class="file-home__header">
       <h1 :id="active ? 'vault-title' : undefined" :aria-live="selecting ? 'polite' : undefined">{{ heading }}</h1>
     </header>
-    <nav class="file-home__path" aria-label="文件位置">
+    <form v-if="searchMode" class="file-home__search" @submit.prevent="applySearch">
+      <label for="file-search-keyword">搜索保险库文件名</label>
+      <input id="file-search-keyword" v-model="draftKeyword" type="search" enterkeyhint="search"
+        placeholder="输入文件名" autocomplete="off">
+      <button type="submit" class="file-home__sheet-primary">搜索</button>
+    </form>
+    <nav v-else class="file-home__path" aria-label="文件位置">
       <button v-if="folder" type="button" class="file-home__back" @click="selectFolder(null)">
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></svg>保险库
       </button>
@@ -472,7 +485,7 @@ onBeforeUnmount(() => {
         <button v-if="error" type="button" @click="emit('retry')">重试</button>
       </div>
 
-      <section v-if="!selecting && !folder && orderedFolders.length && !scopedQuery.keyword" aria-label="文件夹">
+      <section v-if="!searchMode && !selecting && !folder && orderedFolders.length && !scopedQuery.keyword" aria-label="文件夹">
         <h2>文件夹 <span>{{ orderedFolders.length }}</span></h2>
         <button
           v-for="entry in orderedFolders" :key="entry.id" type="button" class="file-home__folder"
@@ -513,7 +526,7 @@ onBeforeUnmount(() => {
             <button
               type="button" class="file-home__file"
               :aria-label="file.favorite ? `${file.name}，已收藏` : file.name"
-              :aria-describedby="`file-home-meta-${file.id}`"
+              :aria-describedby="`${pageId}-meta-${file.id}`"
               :aria-pressed="selecting ? selectedIds.has(file.id) : undefined"
               :disabled="selecting && selectionBusy"
               @pointerdown="startPress($event, file.id)" @pointermove="longPress.move($event.clientX, $event.clientY)"
@@ -529,7 +542,7 @@ onBeforeUnmount(() => {
                 <span class="file-home__name"><strong>{{ file.name }}</strong>
                   <span v-if="file.favorite" class="file-home__favorite" aria-label="已收藏">★</span>
                 </span>
-                <span :id="`file-home-meta-${file.id}`" class="file-home__meta"><span>{{ displayType(file) }}</span><span>{{ formatFileSize(file.size) }}</span><span>{{ formatDate(file.importedAt) }}</span></span>
+                <span :id="`${pageId}-meta-${file.id}`" class="file-home__meta"><span>{{ displayType(file) }}</span><span>{{ formatFileSize(file.size) }}</span><span>{{ formatDate(file.importedAt) }}</span></span>
               </span>
               <span v-if="selecting" class="file-home__selected" aria-hidden="true">
                 <svg v-if="selectedIds.has(file.id)" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>
@@ -545,7 +558,7 @@ onBeforeUnmount(() => {
       </section>
 
       <div v-else-if="!loading && !error" class="file-home__status">
-        {{ filtering ? "没有匹配的文件" : "还没有文件" }}
+        {{ searchPending ? "输入文件名以搜索保险库" : filtering ? "没有匹配的文件" : "还没有文件" }}
         <button v-if="filtering" type="button" @click="clearFilters">清除条件</button>
       </div>
       <button v-if="matched.length > visible.length" type="button" class="file-home__load-more" @click="loadedCount += PHOTO_PAGE_SIZE">
@@ -560,7 +573,10 @@ onBeforeUnmount(() => {
         <button type="button" :disabled="selectionBusy" @click="openSheet('selected')">更多</button>
       </template>
       <template v-else>
-        <button type="button" aria-haspopup="dialog" @click="openSheet('search')">
+        <button v-if="searchMode" type="button" aria-haspopup="dialog" @click="openSheet('filter')">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10m-7 6h4"/></svg>筛选
+        </button>
+        <button v-else type="button" aria-haspopup="dialog" @click="openSheet('search')">
           <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>搜索
         </button>
         <button type="button" class="aperture-dock__primary" :disabled="importDisabled || importing" @click="emit('import', folderId)">
@@ -573,18 +589,18 @@ onBeforeUnmount(() => {
     </ApertureTaskDock>
 
     <dialog
-      ref="dialog" class="file-home__sheet" aria-labelledby="file-home-sheet-title"
+      ref="dialog" class="file-home__sheet" :aria-labelledby="`${pageId}-sheet-title`"
       :style="{ '--file-keyboard-offset': `${keyboardOffset}px` }"
       @cancel.prevent="closeSheet()" @click.self="closeSheet()"
     >
       <div class="file-home__sheet-content">
         <div class="file-home__sheet-head">
-          <h2 id="file-home-sheet-title">{{ sheetTitle }}</h2>
+          <h2 :id="`${pageId}-sheet-title`">{{ sheetTitle }}</h2>
           <button type="button" @click="closeSheet()">取消</button>
         </div>
         <form v-if="sheet === 'search'" class="file-home__search" @submit.prevent="applySearch">
-          <label for="file-home-search">文件名称</label>
-          <input id="file-home-search" ref="searchInput" v-model="draftKeyword" type="search" placeholder="搜索文件名" autocomplete="off">
+          <label :for="`${pageId}-search`">文件名称</label>
+          <input :id="`${pageId}-search`" ref="searchInput" v-model="draftKeyword" type="search" placeholder="搜索文件名" autocomplete="off">
           <label v-if="folder" class="file-home__toggle"><input v-model="draftWholeVault" type="checkbox">搜索整个保险库</label>
           <p role="status">{{ searchHitCount }} 项结果</p>
           <button type="submit" class="file-home__sheet-primary">查看结果</button>

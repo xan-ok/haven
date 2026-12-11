@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { NButton, useMessage } from "naive-ui";
 import ThemePreview from "./ThemePreview.vue";
 import {
@@ -21,10 +21,18 @@ import { buildTokens, cssVariables } from "../theme/tokens.js";
 
 const props = defineProps({
   show: { type: Boolean, default: false },
+  ios: Boolean,
 });
 const emit = defineEmits(["update:show"]);
 
 const message = useMessage();
+const availableThemes = computed(() => props.ios
+  ? builtinThemes.filter(({ id }) => id === "haven-original" || id === "snow")
+  : builtinThemes);
+function themeName(theme) {
+  if (!props.ios) return theme.name;
+  return theme.id === "snow" ? "Paper" : "Ink";
+}
 
 const previewId = ref("");
 const deleteTarget = ref(null);
@@ -91,6 +99,7 @@ watch(
     deleteTarget.value = null;
     conflictPath.value = "";
     await initTheme();
+    if (props.ios) return;
     try {
       await refreshUserThemes();
     } catch {
@@ -194,11 +203,12 @@ async function confirmDelete() {
             <p class="theme-eyebrow">APPEARANCE</p>
             <h2 id="theme-center-title" class="theme-center__title">主题中心</h2>
             <p class="theme-center__desc">
-              选择内置风格，或导入自己制作的主题。切换立即生效，无需重启。
+              {{ ios ? "选择 Ink 或 Paper，切换立即生效。" : "选择内置风格，或导入自己制作的主题。切换立即生效，无需重启。" }}
             </p>
           </div>
           <div class="theme-center__head-actions">
             <n-button
+              v-if="!ios"
               size="small"
               type="primary"
               :loading="importing"
@@ -225,12 +235,12 @@ async function confirmDelete() {
           <section class="theme-center__section" aria-labelledby="builtin-themes-title">
             <div class="theme-center__section-head">
               <h3 id="builtin-themes-title" class="theme-center__section-title">系统主题</h3>
-              <span class="theme-center__count">{{ builtinThemes.length }} 种内置风格</span>
+              <span class="theme-center__count">{{ availableThemes.length }} 种内置风格</span>
             </div>
 
             <div class="theme-grid">
               <article
-                v-for="theme in builtinThemes"
+                v-for="theme in availableThemes"
                 :key="theme.id"
                 class="theme-card"
                 :class="{ 'is-active': theme.id === activeTheme.id }"
@@ -247,7 +257,7 @@ async function confirmDelete() {
                 </div>
                 <div class="theme-card__body">
                   <div class="theme-card__title-row">
-                    <h4 class="theme-card__name">{{ theme.name }}</h4>
+                    <h4 class="theme-card__name">{{ themeName(theme) }}</h4>
                     <span v-if="theme.id === activeTheme.id" class="theme-card__badge">
                       使用中
                     </span>
@@ -279,7 +289,7 @@ async function confirmDelete() {
             </div>
           </section>
 
-          <section class="theme-center__section" aria-labelledby="user-themes-title">
+          <section v-if="!ios" class="theme-center__section" aria-labelledby="user-themes-title">
             <div class="theme-center__section-head">
               <h3 id="user-themes-title" class="theme-center__section-title">我的主题</h3>
               <span class="theme-center__count">{{ userThemes.length }} 个自定义主题</span>
@@ -311,7 +321,7 @@ async function confirmDelete() {
                 </div>
                 <div class="theme-card__body">
                   <div class="theme-card__title-row">
-                    <h4 class="theme-card__name">{{ theme.name }}</h4>
+                    <h4 class="theme-card__name">{{ themeName(theme) }}</h4>
                     <span v-if="theme.id === activeTheme.id" class="theme-card__badge">
                       使用中
                     </span>

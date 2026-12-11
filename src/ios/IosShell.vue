@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, watchEffect } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watchEffect } from "vue";
 import HomeView from "../views/HomeView.vue";
 import { activeTheme } from "../theme/manager.js";
 import { iosThemeCss } from "./appearance.js";
@@ -14,6 +14,15 @@ const aperturePalette = computed(() =>
 
 // Existing dialogs teleport to body. Apply the same platform-only tokens there
 // so dialogs and the underlying workspace always have the same theme.
+const keyboardNav = ref(false);
+function useKeyboard(event) {
+  if (event.key === "Tab" || event.key === "Enter" || event.key === " ") keyboardNav.value = true;
+}
+function usePointer() { keyboardNav.value = false; }
+onMounted(() => {
+  window.addEventListener("keydown", useKeyboard, true);
+  window.addEventListener("pointerdown", usePointer, true);
+});
 const body = document.body;
 body.classList.add("ios-native");
 const viewport = document.querySelector('meta[name="viewport"]');
@@ -35,13 +44,15 @@ watchEffect((onCleanup) => {
   });
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", useKeyboard, true);
+  window.removeEventListener("pointerdown", usePointer, true);
   body.classList.remove("ios-native");
   if (viewport) viewport.content = previousViewport;
 });
 </script>
 
 <template>
-  <div class="ios-shell" :data-aperture-palette="aperturePalette">
+  <div class="ios-shell" :data-aperture-palette="aperturePalette" :data-keyboard-nav="keyboardNav">
     <HomeView ios />
   </div>
 </template>
