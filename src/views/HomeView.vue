@@ -55,19 +55,19 @@ const showTabs = computed(() =>
   props.ios && showIosNavigation(view.value, privacyCover.value, immersive.value || themeCenterOpen.value),
 );
 const entryScreen = computed(() => props.ios && ["uninitialized", "locked", "unavailable"].includes(view.value));
-const keyboardHeight = ref(null);
-const entryViewport = computed(() => entryScreen.value && keyboardHeight.value
-  ? { "--entry-visible-height": `${keyboardHeight.value}px` }
+const entryVisibleHeight = ref(null);
+const entryViewport = computed(() => entryScreen.value && entryVisibleHeight.value
+  ? { "--entry-visible-height": `${entryVisibleHeight.value}px` }
   : undefined);
 
 function updateEntryViewport() {
   const viewport = window.visualViewport;
   if (!viewport || view.value !== "locked") {
-    keyboardHeight.value = null;
+    entryVisibleHeight.value = null;
     return;
   }
   // WKWebView can resize the visual viewport without resizing its layout viewport.
-  keyboardHeight.value = viewport.scale === 1 && window.innerHeight - viewport.height > 80
+  entryVisibleHeight.value = viewport.scale === 1 && Math.max(window.innerHeight, document.documentElement.clientHeight) - viewport.height > 1
     ? Math.round(viewport.height)
     : null;
 }
@@ -372,7 +372,7 @@ onBeforeUnmount(() => {
 
 <template>
   <main ref="recoveryView" class="haven-screen"
-    :class="{ 'haven-aperture-screen': apertureScreen, 'haven-entry-screen': entryScreen, 'haven-entry-screen--keyboard': entryScreen && keyboardHeight }"
+    :class="{ 'haven-aperture-screen': apertureScreen, 'haven-entry-screen': entryScreen, 'haven-entry-screen--keyboard': entryScreen && entryVisibleHeight }"
     :style="entryViewport"
     :data-vault-view="view">
     <div v-if="privacyCover" class="haven-privacy-cover" aria-hidden="true">

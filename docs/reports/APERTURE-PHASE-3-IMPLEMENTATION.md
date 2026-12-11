@@ -60,3 +60,40 @@ Xcode 首次链接因命令行覆盖遗漏 Swift 搜索路径失败，恢复默�
 初轮启用空的 Cargo 目标目录、独立 Xcode DerivedData 和新建 iOS 专用模拟器。键盘修订后再次清除该目录内的 Haven Simulator 编译产物，重新生成前端、Rust 静态库和新的 Xcode DerivedData，安装后逐一校验可执行文件。已有独立测试库和位置配置另存，保留现有保险库、备份、用户数据、签名及未跟踪资料。
 
 当前生产状态返回固定保险库名称。长名称、长错误以及 320／375／430px 由隔离浏览器验证，因此未制作原生长名称截图。真机验收仍需复核系统自动填充、光标及选区、Reduce Motion、归档真实恢复、大字号交互，以及后台遮罩和原生揭幕全过程。
+
+## Phase 3 收尾 · 键盘与无障碍
+
+基线为 `ca2134046a8c9d048b69fdce4993c065d6ed69d5`。原验收图的密码框为空，按钮为禁用态。本轮检查输入后的启用态、错误后的按钮位置，以及通过屏幕按钮完成的重试。
+
+- 锁定页把 WKWebView 的可见视口高度用作滚动区域的上限。键盘期间底部使用普通内边距，避免在已经缩小的视口上再次计入底部安全区。横屏收起品牌行与锁定说明中的状态标签，腾出操作空间。
+- 提交时拦截可取消的编辑事件，保持当前输入焦点和系统键盘。请求使用提交时的密码，继续由原有守卫阻止重复提交。显隐切换在同一次用户手势中更新输入类型并恢复选区。
+- 错误存在时，输入字段用 `aria-describedby` 指向可见错误并保留 `aria-invalid`。字段已聚焦时，错误仅由字段说明承载。焦点在其他控件时通过 assertive live region 通知。iOS 错误回调不再强制切换焦点。此前同时使用实时播报和字段说明时，模拟器曾捕获同一次读出包含两遍错误。
+- 欢迎与锁定页直接渲染[正式 Aperture SVG](../design-review/haven-ios-brand-phase-0.5/assets/aperture-mark.svg)，保留 60 pt 与 24 pt 尺寸，描边使用当前主题强调色。装饰图形对辅助技术隐藏，Haven 字标可读。
+
+最终构建清理专用 Cargo 的 Haven 模拟器目标，使用新 Xcode DerivedData 重新构建并覆盖安装。构建、测试和安装中核验的可执行文件 SHA-256 均为 `7bd2de7272ae5e3666995190d516551086cec521c76275d9554d9c92bffc3967`。使用 iPhone 18 Pro Max 模拟器、iOS 27.2 和独立测试库。未进行 iPhone 真机验收。现有保险库、备份和未跟踪资料保留。
+
+前端测试 173/173，Vite 生产构建、iOS Simulator Release 和 macOS Release 构建通过。Rust 源码、原生锁定与揭幕协议、应用配置和依赖无改动。
+
+### 最终模拟器结果
+
+| 检查 | 结果 |
+| --- | --- |
+| Ink / Paper 竖屏系统键盘 | 两个主题均通过布局断言。库名、密码框、启用的主按钮完整位于系统键盘上方。密码错误后键盘保留，错误与主按钮同时显示，清空后的按钮呈禁用态。 |
+| 点击主按钮重试 | Paper 用正确密码重试后进入 Photos。Ink 最终自动化运行已点击主按钮，但在 20 秒内未检测到 Photos，重试验收未通过。 |
+| 正式 SVG | 欢迎页及锁定页均核对了 Ink / Paper 的标志呈现。 |
+| VoiceOver | 输入框已具备条件式错误关联。最终模拟器用例导航到了密码字段，但未捕获错误读出，错误播报及去重验收未通过。 |
+| 横屏系统键盘 | 键盘已展开。尝试滚动后，自动化仍未确认主按钮可点按，此项未通过。 |
+| 密码显隐 | 通过。用系统键盘在测试字符串中移动光标，显示及重新隐藏后，无需重新点选输入框即可在原光标位置继续输入。 |
+
+以下截图均取自本轮最终安装包。竖屏视口为 440 × 956 pt，截图原始分辨率为 1320 × 2868 px。
+
+| 状态 | Ink | Paper |
+| --- | --- | --- |
+| 欢迎页与正式标志 | [01-welcome-ink.png](aperture-phase3-entry-fix-assets/01-welcome-ink.png) | [02-welcome-paper.png](aperture-phase3-entry-fix-assets/02-welcome-paper.png) |
+| 锁定页与正式标志 | [03-locked-ink.png](aperture-phase3-entry-fix-assets/03-locked-ink.png) | [04-locked-paper.png](aperture-phase3-entry-fix-assets/04-locked-paper.png) |
+| 原生键盘和启用的主按钮 | [05-keyboard-ink.png](aperture-phase3-entry-fix-assets/05-keyboard-ink.png) | [06-keyboard-paper.png](aperture-phase3-entry-fix-assets/06-keyboard-paper.png) |
+| 错误、主按钮与原生键盘 | [07-error-keyboard-ink.png](aperture-phase3-entry-fix-assets/07-error-keyboard-ink.png) | [08-error-keyboard-paper.png](aperture-phase3-entry-fix-assets/08-error-keyboard-paper.png) |
+
+横屏复测截图记录未通过状态。iPhone 18 Pro Max 模拟器，iOS 27.2，Paper，956 × 440 pt，系统键盘已展开，主操作未进入可见区域。[09-landscape-keyboard-diagnostic.png](aperture-phase3-entry-fix-assets/09-landscape-keyboard-diagnostic.png)
+
+本轮仍有三项未通过验收：横屏主操作可达性、VoiceOver 错误播报、Ink 错误后成功重试。

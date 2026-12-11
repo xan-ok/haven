@@ -36,9 +36,11 @@ const submitting = ref(false);
 const mobile = ref(props.ios);
 const slow = ref(false);
 const error = ref("");
+const announceError = ref(false);
 const passwordInput = ref(null);
 const showPassword = ref(false);
 let slowTimer = null;
+let passwordHadFocusOnTap = false;
 
 const canSubmit = computed(() => password.value.length > 0 && !submitting.value);
 
@@ -46,21 +48,28 @@ function keepPasswordFocus(event) {
   if (document.activeElement === passwordInput.value) event.preventDefault();
 }
 
+function preparePasswordToggle(event) {
+  passwordHadFocusOnTap = document.activeElement === passwordInput.value;
+  keepPasswordFocus(event);
+}
+
 function maskPasswordWhenHidden() {
   if (document.visibilityState === "hidden") showPassword.value = false;
 }
 
-async function togglePassword() {
+function togglePassword(event) {
   const input = passwordInput.value;
   if (!(input instanceof HTMLInputElement) || submitting.value) return;
-  const hasFocus = document.activeElement === input;
+  const hasFocus = document.activeElement === input || (event.detail > 0 && passwordHadFocusOnTap);
+  passwordHadFocusOnTap = false;
   const start = input.selectionStart;
   const end = input.selectionEnd;
   const direction = input.selectionDirection;
   showPassword.value = !showPassword.value;
-  await nextTick();
-  if (passwordInput.value !== input || submitting.value) return;
-  if (hasFocus && document.activeElement !== input) input.focus({ preventScroll: true });
+  // Refresh WebKit’s editing session within the native tap before restoring the caret.
+  if (hasFocus) input.blur();
+  input.type = showPassword.value ? "text" : "password";
+  if (hasFocus) input.focus({ preventScroll: true });
   if (start !== null && end !== null) input.setSelectionRange(start, end, direction ?? undefined);
 }
 
@@ -230,7 +239,10 @@ async function openRestoredVault() {
 
 async function submit() {
   if (!canSubmit.value || (props.ios && (restoreRunning.value || restoreOpen.value))) return;
-  if (props.ios) showPassword.value = false;
+  if (props.ios) {
+    showPassword.value = false;
+    announceError.value = document.activeElement !== passwordInput.value;
+  }
   submitting.value = true;
   error.value = "";
   slow.value = false;
@@ -248,6 +260,8 @@ async function submit() {
     if (UNAVAILABLE_CODES.has(normalized.code)) {
       emit("unavailable", normalized.message);
     } else {
+      // An editing field exposes the description. The live region covers other focus positions.
+      announceError.value = document.activeElement !== passwordInput.value;
       error.value = normalized.message;
     }
     if (!props.ios) {
@@ -260,10 +274,6 @@ async function submit() {
     if (slowTimer !== null) {
       window.clearTimeout(slowTimer);
       slowTimer = null;
-    }
-    if (props.ios && error.value) {
-      await nextTick();
-      passwordInput.value?.focus();
     }
   }
 }
@@ -307,7 +317,8 @@ onBeforeUnmount(() => {
             ref="passwordInput"
             v-model="password"
             :type="showPassword ? 'text' : 'password'"
-            :readonly="submitting"
+            @beforeinput="submitting && $event.preventDefault()"
+            :aria-describedby="error ? 'vault-unlock-error' : undefined"
             :aria-invalid="Boolean(error)"
             placeholder="输入主密码"
             autocomplete="current-password"
@@ -322,7 +333,8 @@ onBeforeUnmount(() => {
             :disabled="submitting"
             :aria-label="showPassword ? '隐藏主密码' : '显示主密码'"
             :aria-pressed="showPassword"
-            @pointerdown="keepPasswordFocus"
+            @pointerdown="preparePasswordToggle"
+            @pointercancel="passwordHadFocusOnTap = false"
             @click="togglePassword"
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -332,8 +344,9 @@ onBeforeUnmount(() => {
             </svg>
           </button>
         </div>
-        <p v-if="error" id="vault-unlock-error" class="vault-unlock-error" role="alert">{{ error }}</p>
-        <button type="submit" class="vault-entry-primary" :disabled="!canSubmit || restoreRunning">
+        <p id="vault-unlock-error" class="vault-unlock-error" :aria-hidden="announceError ? undefined : true" :aria-live="announceError ? 'assertive' : 'off'" aria-atomic="true">{{ error }}</p>
+        <button type="submit" class="vault-entry-primary" :disabled="!canSubmit || restoreRunning"
+          @mousedown="keepPasswordFocus">
           {{ submitting ? "正在解锁…" : "解锁保险库" }}
         </button>
       </form>

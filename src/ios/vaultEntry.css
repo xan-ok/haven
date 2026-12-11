@@ -19,7 +19,9 @@
 }
 
 .ios-shell .haven-entry-screen--keyboard[data-vault-view="locked"] > .haven-screen__content {
-  flex: 0 1 var(--entry-visible-height);
+  flex: 0 1 auto;
+  box-sizing: border-box;
+  max-block-size: var(--entry-visible-height);
   padding-bottom: 12px;
 }
 
@@ -57,11 +59,20 @@
   line-height: 1.05;
 }
 
-.ios-shell .vault-entry-mark svg {
+.ios-shell .vault-entry-mark__glyph {
   width: 60px;
   height: 60px;
   flex: none;
-  color: var(--aperture-accent);
+}
+
+.ios-shell .vault-entry-mark__glyph svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ios-shell .vault-entry-mark__glyph svg [stroke] {
+  stroke: var(--aperture-accent);
 }
 
 .ios-shell .vault-entry-mark--compact {
@@ -70,7 +81,7 @@
   font-size: 1.2em;
 }
 
-.ios-shell .vault-entry-mark--compact svg {
+.ios-shell .vault-entry-mark--compact .vault-entry-mark__glyph {
   width: 24px;
   height: 24px;
 }

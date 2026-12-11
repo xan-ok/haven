@@ -96,6 +96,8 @@
   font-size: .875em;
 }
 
+.vault-unlock-error:empty { position: absolute; }
+
 .vault-unlock-support {
   justify-items: center;
   text-align: center;
@@ -138,6 +140,18 @@
 
 .haven-entry-screen--keyboard .vault-unlock-form {
   margin-top: 0;
+}
+
+@media (orientation: landscape) {
+  .haven-entry-screen--keyboard .vault-entry--locked .vault-entry-mark,
+  .haven-entry-screen--keyboard .vault-unlock-kicker {
+    display: none;
+  }
+
+  .haven-entry-screen--keyboard .vault-entry--locked,
+  .haven-entry-screen--keyboard .vault-unlock-form {
+    gap: 4px;
+  }
 }
 
 .vault-unlock-announcement {
