@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { NButton, NInput } from "naive-ui";
+import VaultEntryMark from "../ios/VaultEntryMark.vue";
+import "../ios/vaultUnlock.css";
 import { formatFileSize } from "../lib/fileFormat.js";
 import {
   chooseDirectory,
@@ -18,6 +20,7 @@ import {
 const props = defineProps({
   vaultName: { type: String, default: "我的保险库" },
   vaultPath: { type: String, default: "" },
+  ios: { type: Boolean, default: false },
 });
 const emit = defineEmits(["unlocked", "unavailable", "relocate", "opened"]);
 
@@ -30,13 +33,36 @@ const UNAVAILABLE_CODES = new Set([
 
 const password = ref("");
 const submitting = ref(false);
-const mobile = ref(false);
+const mobile = ref(props.ios);
 const slow = ref(false);
 const error = ref("");
 const passwordInput = ref(null);
+const showPassword = ref(false);
 let slowTimer = null;
 
 const canSubmit = computed(() => password.value.length > 0 && !submitting.value);
+
+function keepPasswordFocus(event) {
+  if (document.activeElement === passwordInput.value) event.preventDefault();
+}
+
+function maskPasswordWhenHidden() {
+  if (document.visibilityState === "hidden") showPassword.value = false;
+}
+
+async function togglePassword() {
+  const input = passwordInput.value;
+  if (!(input instanceof HTMLInputElement) || submitting.value) return;
+  const hasFocus = document.activeElement === input;
+  const start = input.selectionStart;
+  const end = input.selectionEnd;
+  const direction = input.selectionDirection;
+  showPassword.value = !showPassword.value;
+  await nextTick();
+  if (passwordInput.value !== input || submitting.value) return;
+  if (hasFocus && document.activeElement !== input) input.focus({ preventScroll: true });
+  if (start !== null && end !== null) input.setSelectionRange(start, end, direction ?? undefined);
+}
 
 // FR-47：锁定屏的独立恢复流程，复用 FR-46 的验证与恢复命令。
 const restoreOpen = ref(false);
@@ -203,7 +229,8 @@ async function openRestoredVault() {
 }
 
 async function submit() {
-  if (!canSubmit.value) return;
+  if (!canSubmit.value || (props.ios && (restoreRunning.value || restoreOpen.value))) return;
+  if (props.ios) showPassword.value = false;
   submitting.value = true;
   error.value = "";
   slow.value = false;
@@ -223,8 +250,10 @@ async function submit() {
     } else {
       error.value = normalized.message;
     }
-    await nextTick();
-    passwordInput.value?.focus();
+    if (!props.ios) {
+      await nextTick();
+      passwordInput.value?.focus();
+    }
   } finally {
     submitting.value = false;
     slow.value = false;
@@ -232,16 +261,22 @@ async function submit() {
       window.clearTimeout(slowTimer);
       slowTimer = null;
     }
+    if (props.ios && error.value) {
+      await nextTick();
+      passwordInput.value?.focus();
+    }
   }
 }
 
 onMounted(async () => {
+  if (props.ios) document.addEventListener("visibilitychange", maskPasswordWhenHidden);
   unlistenRestore = await onRestoreProgress(handleRestoreProgress);
   // 移动端没有可用的目录选择器，隐藏「打开其他保险库」与「从备份恢复」。
-  mobile.value = Boolean((await getPlatformInfo()).mobile);
+  if (!props.ios) mobile.value = Boolean((await getPlatformInfo()).mobile);
 });
 
 onBeforeUnmount(() => {
+  if (props.ios) document.removeEventListener("visibilitychange", maskPasswordWhenHidden);
   if (slowTimer !== null) window.clearTimeout(slowTimer);
   if (typeof unlistenRestore === "function") unlistenRestore();
   unlistenRestore = null;
@@ -256,7 +291,55 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="haven-card" aria-labelledby="unlock-title">
+  <section class="haven-card" :class="{ 'vault-entry vault-entry--locked': ios }" aria-labelledby="unlock-title">
+    <template v-if="ios">
+      <VaultEntryMark compact />
+      <header class="vault-unlock-header">
+        <p class="vault-unlock-kicker">保险库已锁定</p>
+        <h1 id="unlock-title">{{ vaultName }}</h1>
+        <p class="vault-unlock-lead">输入主密码打开保险库。</p>
+      </header>
+      <form class="vault-unlock-form" :aria-busy="submitting" @submit.prevent="submit">
+        <label class="vault-unlock-label" for="vault-unlock-password">主密码</label>
+        <div class="vault-unlock-input">
+          <input
+            id="vault-unlock-password"
+            ref="passwordInput"
+            v-model="password"
+            :type="showPassword ? 'text' : 'password'"
+            :readonly="submitting"
+            :aria-invalid="Boolean(error)"
+            placeholder="输入主密码"
+            autocomplete="current-password"
+            autocapitalize="none"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="go"
+          />
+          <button
+            type="button"
+            class="vault-unlock-eye"
+            :disabled="submitting"
+            :aria-label="showPassword ? '隐藏主密码' : '显示主密码'"
+            :aria-pressed="showPassword"
+            @pointerdown="keepPasswordFocus"
+            @click="togglePassword"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
+              <circle cx="12" cy="12" r="2.5" />
+              <path v-if="showPassword" d="m4 4 16 16" />
+            </svg>
+          </button>
+        </div>
+        <p v-if="error" id="vault-unlock-error" class="vault-unlock-error" role="alert">{{ error }}</p>
+        <button type="submit" class="vault-entry-primary" :disabled="!canSubmit || restoreRunning">
+          {{ submitting ? "正在解锁…" : "解锁保险库" }}
+        </button>
+      </form>
+      <p v-if="submitting" class="vault-unlock-announcement" role="status">正在解锁保险库</p>
+    </template>
+    <template v-else>
     <p class="haven-eyebrow">已锁定</p>
     <h1 id="unlock-title" class="haven-section-title">{{ props.vaultName }}</h1>
     <p class="haven-lead">输入主密码，打开你的私人抽屉。</p>
@@ -278,6 +361,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="error" class="haven-error" role="alert">{{ error }}</div>
+    </template>
 
     <div
       v-if="restoreState.status === 'running'"
@@ -324,7 +408,22 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="haven-actions">
+    <div v-if="ios" class="vault-unlock-support">
+      <button
+        type="button"
+        class="vault-entry-secondary"
+        :disabled="submitting || restoreRunning || restoreVerifying"
+        @click="startRestore"
+      >
+        从备份归档恢复
+      </button>
+      <p>Haven 不保存主密码，也无法找回或重置。</p>
+      <details v-if="vaultPath" class="vault-unlock-position">
+        <summary>查看保险库位置</summary>
+        <p>{{ vaultPath }}</p>
+      </details>
+    </div>
+    <div v-else class="haven-actions">
       <div class="haven-actions__row">
         <n-button
           v-if="!mobile"
@@ -397,7 +496,10 @@ onBeforeUnmount(() => {
             }"
             @update:value="restorePassword = $event"
           />
-          <p class="haven-rename__hint">
+          <p v-if="ios" class="haven-rename__hint">
+            主密码正确后，Haven 会验证加密归档并恢复保险库。
+          </p>
+          <p v-else class="haven-rename__hint">
             验证只读取备份中的加密索引，不会解密任何文件；通过后再选择恢复位置。
           </p>
           <p v-if="restoreDialogError" class="haven-rename__error" role="alert">
@@ -407,7 +509,7 @@ onBeforeUnmount(() => {
             正在验证主密码…请稍候。
           </p>
           <div class="haven-delete__actions">
-            <n-button quaternary size="small" @click="emit('relocate')">打开其他保险库</n-button>
+            <n-button v-if="!ios" quaternary size="small" @click="emit('relocate')">打开其他保险库</n-button>
             <div class="haven-delete__confirm-actions">
               <n-button size="small" :disabled="restoreVerifying" @click="closeRestoreDialog">
                 取消

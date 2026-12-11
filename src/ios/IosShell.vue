@@ -5,6 +5,7 @@ import { activeTheme } from "../theme/manager.js";
 import { iosThemeCss } from "./appearance.js";
 import "./iosShell.css";
 import "./aperture.css";
+import "./vaultEntry.css";
 
 const props = defineProps({ darkDefault: Boolean });
 const aperturePalette = computed(() =>

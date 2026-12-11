@@ -1,6 +1,6 @@
-/* Workspace palettes deliberately stop at Photos and Files. Other presets
+/* Photos, Files and Vault Entry share Aperture colors. Other presets
    and imported themes continue to supply their own semantic colors. */
-.ios-shell .haven-aperture-screen {
+.ios-shell :is(.haven-aperture-screen, .haven-entry-screen) {
   --aperture-background: var(--ios-background);
   --aperture-surface: var(--ios-surface);
   --aperture-ink: var(--ios-text);
@@ -18,7 +18,7 @@
   color: var(--aperture-ink);
 }
 
-.ios-shell[data-aperture-palette="ink"] .haven-aperture-screen {
+.ios-shell[data-aperture-palette="ink"] :is(.haven-aperture-screen, .haven-entry-screen) {
   --aperture-background: #111b23;
   --aperture-surface: #1a2833;
   --aperture-ink: #edf3f4;
@@ -32,7 +32,7 @@
   color-scheme: dark;
 }
 
-.ios-shell[data-aperture-palette="paper"] .haven-aperture-screen {
+.ios-shell[data-aperture-palette="paper"] :is(.haven-aperture-screen, .haven-entry-screen) {
   --aperture-background: #edf1f2;
   --aperture-surface: #f8faf9;
   --aperture-ink: #18262b;

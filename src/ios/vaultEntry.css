@@ -1,0 +1,146 @@
+.ios-shell .haven-entry-screen {
+  --entry-warm: var(--aperture-surface);
+  --entry-gutter: clamp(16px, 5.3vw, 24px);
+}
+
+.ios-shell[data-aperture-palette="ink"] .haven-entry-screen { --entry-warm: #27302f; }
+.ios-shell[data-aperture-palette="paper"] .haven-entry-screen { --entry-warm: #f3ede2; }
+
+.ios-shell .haven-entry-screen[data-vault-view] > .haven-screen__content {
+  align-items: center;
+  padding: calc(env(safe-area-inset-top) + 12px)
+    max(var(--entry-gutter), env(safe-area-inset-right))
+    calc(12px + env(safe-area-inset-bottom))
+    max(var(--entry-gutter), env(safe-area-inset-left));
+}
+
+.ios-shell .haven-entry-screen[data-vault-view="unavailable"] > .haven-screen__content {
+  padding-top: calc(env(safe-area-inset-top) + 60px);
+}
+
+.ios-shell .haven-entry-screen--keyboard[data-vault-view="locked"] > .haven-screen__content {
+  flex: 0 1 var(--entry-visible-height);
+  padding-bottom: 12px;
+}
+
+.ios-shell .haven-entry-screen .haven-appearance {
+  z-index: 2;
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 10px;
+  border-color: transparent;
+  color: var(--aperture-muted);
+  background: transparent;
+}
+
+.ios-shell .vault-entry {
+  box-sizing: border-box;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  width: min(100%, 440px);
+  min-height: 100%;
+  color: var(--aperture-ink);
+  font: -apple-system-body;
+  line-height: 1.45;
+}
+
+.ios-shell .vault-entry-mark {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--aperture-ink);
+  font-size: 2.125em;
+  font-weight: 700;
+  letter-spacing: -.045em;
+  line-height: 1.05;
+}
+
+.ios-shell .vault-entry-mark svg {
+  width: 60px;
+  height: 60px;
+  flex: none;
+  color: var(--aperture-accent);
+}
+
+.ios-shell .vault-entry-mark--compact {
+  flex-direction: row;
+  align-items: center;
+  font-size: 1.2em;
+}
+
+.ios-shell .vault-entry-mark--compact svg {
+  width: 24px;
+  height: 24px;
+}
+
+.ios-shell .vault-entry-primary,
+.ios-shell .vault-entry-secondary {
+  min-width: 44px;
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font: inherit;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.ios-shell .vault-entry-primary {
+  color: var(--aperture-on-accent);
+  background: var(--aperture-accent);
+}
+
+.ios-shell .vault-entry-primary:disabled {
+  border-color: var(--aperture-line);
+  color: var(--aperture-muted);
+  background: var(--aperture-surface);
+}
+
+.ios-shell .vault-entry-secondary {
+  min-height: 44px;
+  color: var(--aperture-muted);
+  background: transparent;
+}
+
+.ios-shell .vault-entry--welcome { padding-top: 58px; }
+
+.ios-shell .vault-entry-welcome__hero {
+  display: grid;
+  gap: 20px;
+  padding: 24px;
+  background: var(--entry-warm);
+}
+
+.ios-shell .vault-entry-welcome__hero .vault-entry-mark {
+  animation: vault-entry-arrive 200ms ease-out both;
+}
+
+.ios-shell .vault-entry-welcome__hero h1 {
+  margin: 0;
+  font-size: 1.78em;
+  line-height: 1.16;
+  letter-spacing: -.035em;
+}
+
+.ios-shell .vault-entry-welcome__hero p,
+.ios-shell .vault-entry-welcome__actions p {
+  margin: 8px 0 0;
+  color: var(--aperture-muted);
+  font-size: .875em;
+}
+
+.ios-shell .vault-entry-welcome__actions {
+  display: grid;
+  margin-top: auto;
+  padding-top: 24px;
+}
+
+@keyframes vault-entry-arrive {
+  from { opacity: 0; transform: translateY(4px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ios-shell .vault-entry-welcome__hero .vault-entry-mark { animation: none; }
+}

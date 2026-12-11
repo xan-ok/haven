@@ -6,6 +6,7 @@ import UnlockPanel from "../components/UnlockPanel.vue";
 import VaultPanel from "../components/VaultPanel.vue";
 import ThemeCenter from "../theme/ThemeCenter.vue";
 import IosTabBar from "../ios/IosTabBar.vue";
+import VaultEntryMark from "../ios/VaultEntryMark.vue";
 import {
   createIosNavigation,
   isRecoverySurfaceReady,
@@ -53,6 +54,34 @@ const privacyCover = ref(false);
 const showTabs = computed(() =>
   props.ios && showIosNavigation(view.value, privacyCover.value, immersive.value || themeCenterOpen.value),
 );
+const entryScreen = computed(() => props.ios && ["uninitialized", "locked", "unavailable"].includes(view.value));
+const keyboardHeight = ref(null);
+const entryViewport = computed(() => entryScreen.value && keyboardHeight.value
+  ? { "--entry-visible-height": `${keyboardHeight.value}px` }
+  : undefined);
+
+function updateEntryViewport() {
+  const viewport = window.visualViewport;
+  if (!viewport || view.value !== "locked") {
+    keyboardHeight.value = null;
+    return;
+  }
+  // WKWebView can resize the visual viewport without resizing its layout viewport.
+  keyboardHeight.value = viewport.scale === 1 && window.innerHeight - viewport.height > 80
+    ? Math.round(viewport.height)
+    : null;
+}
+
+async function handleUnlocked(next) {
+  applyStatus(next);
+  if (!props.ios || next.state !== "unlocked") return;
+  await nextTick();
+  if (view.value !== "unlocked" || privacyCover.value) return;
+  const heading = contentView.value?.querySelector("#vault-title");
+  heading?.focus({ preventScroll: true });
+  message.success("已解锁");
+}
+
 const apertureScreen = computed(() =>
   props.ios && view.value === "unlocked" && iosTab.value !== "settings"
 );
@@ -71,6 +100,7 @@ async function selectIosTab(tab) {
 watch(view, (next, previous) => {
   if (!props.ios || next === previous) return;
   if (previous === "unlocked") themeCenterOpen.value = false;
+  updateEntryViewport();
   iosTab.value = navigation.reset();
   immersive.value = false;
   if (contentView.value) contentView.value.scrollTop = 0;
@@ -296,6 +326,10 @@ async function checkIdle() {
 }
 
 onMounted(async () => {
+  if (props.ios) {
+    window.visualViewport?.addEventListener("resize", updateEntryViewport);
+    window.addEventListener("resize", updateEntryViewport);
+  }
   ACTIVITY_EVENTS.forEach((name) =>
     window.addEventListener(name, onActivity, { passive: true })
   );
@@ -321,6 +355,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  window.visualViewport?.removeEventListener("resize", updateEntryViewport);
+  window.removeEventListener("resize", updateEntryViewport);
   disposed = true;
   lifecycleGeneration += 1;
   ACTIVITY_EVENTS.forEach((name) => window.removeEventListener(name, onActivity));
@@ -335,7 +371,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main ref="recoveryView" class="haven-screen" :class="{ 'haven-aperture-screen': apertureScreen }" :data-vault-view="view">
+  <main ref="recoveryView" class="haven-screen"
+    :class="{ 'haven-aperture-screen': apertureScreen, 'haven-entry-screen': entryScreen, 'haven-entry-screen--keyboard': entryScreen && keyboardHeight }"
+    :style="entryViewport"
+    :data-vault-view="view">
     <div v-if="privacyCover" class="haven-privacy-cover" aria-hidden="true">
       <div class="haven-privacy-cover__inner">
         <div class="haven-mark" aria-hidden="true">
@@ -414,7 +453,8 @@ onBeforeUnmount(() => {
       v-else-if="view === 'locked'"
       :vault-name="vaultName"
       :vault-path="vaultPath"
-      @unlocked="applyStatus"
+      :ios="ios"
+      @unlocked="handleUnlocked"
       @unavailable="showUnavailable"
       @relocate="handleOpenExisting"
       @opened="handleRestoredOpened"
@@ -462,6 +502,20 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <section v-else-if="ios" class="vault-entry vault-entry--welcome" aria-labelledby="haven-title">
+      <div class="vault-entry-welcome__hero">
+        <VaultEntryMark />
+        <div>
+          <h1 id="haven-title">你的文件，只属于你。</h1>
+          <p lang="en">A Private World, Beautifully Ordered.</p>
+        </div>
+      </div>
+      <div class="vault-entry-welcome__actions">
+        <button type="button" class="vault-entry-primary" @click="startCreate">创建保险库</button>
+        <p>数据保存在本机，无需联网。</p>
+      </div>
+    </section>
+
     <section v-else class="haven-card" aria-labelledby="haven-title">
       <div class="haven-mark" aria-hidden="true">
         <svg viewBox="0 0 48 48" fill="none">
@@ -506,7 +560,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <footer v-if="view !== 'unlocked'" class="haven-footer">
+    <footer v-if="view !== 'unlocked' && !entryScreen" class="haven-footer">
       <span>v0.1.3</span>
       <span class="haven-dot" aria-hidden="true">·</span>
       <span>数据保存在本机</span>

@@ -424,7 +424,7 @@ onBeforeUnmount(() => {
   <div ref="root" class="photo-home">
     <header class="photo-home__header">
       <div class="photo-home__heading">
-        <h1 :id="active ? 'vault-title' : undefined" :aria-live="selecting ? 'polite' : undefined">
+        <h1 :id="active ? 'vault-title' : undefined" tabindex="-1" :aria-live="selecting ? 'polite' : undefined">
           {{ selecting ? `已选 ${selectedCount} 项` : "照片" }}
         </h1>
       </div>
