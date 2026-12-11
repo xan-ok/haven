@@ -1,0 +1,147 @@
+.ios-settings {
+  display: grid;
+  gap: 18px;
+  padding-block: 8px 20px;
+  color: var(--aperture-ink);
+}
+
+.ios-settings__group {
+  min-width: 0;
+  padding-inline: 12px;
+  border: 1px solid var(--aperture-line);
+  border-radius: 12px;
+  background: var(--aperture-surface);
+}
+
+.ios-settings__group h2 {
+  margin: 12px 0 4px;
+  font-size: .875em;
+  font-weight: 650;
+  color: var(--aperture-muted);
+}
+
+.ios-settings__action,
+.ios-settings__disclosure > summary {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 4px;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+
+.ios-settings__action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  border: 0;
+  background: transparent;
+}
+
+.ios-settings__action:not(:disabled):active,
+.ios-settings__disclosure > summary:active {
+  background: color-mix(in srgb, var(--aperture-accent) 14%, transparent);
+}
+
+.ios-settings__action:focus-visible,
+.ios-settings__disclosure > summary:focus-visible {
+  outline: 2px solid var(--aperture-accent);
+  outline-offset: -2px;
+}
+
+.ios-settings__action:disabled {
+  opacity: .55;
+}
+
+.ios-settings__action + .ios-settings__action,
+.ios-settings__action + .ios-settings__disclosure,
+.ios-settings__disclosure + .ios-settings__disclosure {
+  border-top: 1px solid var(--aperture-line);
+}
+
+.ios-settings__disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  box-sizing: border-box;
+  cursor: pointer;
+  list-style: none;
+}
+
+.ios-settings__disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ios-settings__disclosure > summary::after {
+  content: "";
+  flex: none;
+  inline-size: 7px;
+  block-size: 7px;
+  margin-inline-end: 4px;
+  border-inline-end: 1.5px solid var(--aperture-muted);
+  border-block-end: 1.5px solid var(--aperture-muted);
+  transform: rotate(-45deg);
+}
+
+.ios-settings__disclosure[open] > summary::after {
+  transform: rotate(45deg);
+}
+
+.ios-settings__disclosure p,
+.ios-settings__disclosure ul,
+.ios-settings__caption {
+  margin: 4px 4px 12px;
+  color: var(--aperture-muted);
+  font-size: .9em;
+  line-height: 1.55;
+}
+
+.ios-settings__disclosure ul {
+  padding-inline-start: 1.35em;
+}
+
+.ios-settings__disclosure li + li {
+  margin-block-start: 6px;
+}
+
+.ios-settings__meta,
+.ios-settings__about span {
+  color: var(--aperture-muted);
+  font-size: .85em;
+}
+
+.ios-settings__about {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin: 8px 4px 0;
+  font-size: 1.2em;
+  font-weight: 650;
+}
+
+.ios-settings__link {
+  margin-block-end: 8px;
+}
+
+.ios-settings__link code,
+.ios-settings__notices {
+  overflow-wrap: anywhere;
+  color: var(--aperture-muted);
+  font-family: ui-monospace, monospace;
+  font-size: .8em;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ios-settings__notices {
+  white-space: pre-wrap;
+  margin: 4px 4px 12px;
+}
+
+.ios-settings__disclosure .ios-settings__copy-result {
+  color: var(--aperture-accent);
+}

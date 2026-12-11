@@ -8,6 +8,7 @@ import PhotoHome from "../ios/PhotoHome.vue";
 import FileHome from "../ios/FileHome.vue";
 import ApertureViewer from "../ios/ApertureViewer.vue";
 import { documentPreviewType } from "../ios/documentPreview.js";
+import SettingsHome from "../ios/SettingsHome.vue";
 import { fileTypeCategory, fileTypeLabel, formatFileSize, formatFileTime } from "../lib/fileFormat.js";
 import { IOS_TABS } from "../lib/iosWorkspace.js";
 import { createFileDetails } from "../lib/fileDetails.js";
@@ -2079,9 +2080,9 @@ onBeforeUnmount(() => {
       >
         {{ iosTitle || vaultName }}
       </h1>
-      <div class="haven-vault__head-actions">
+      <div v-if="!iosSettings" class="haven-vault__head-actions">
         <button
-          v-if="!iosTab || iosSettings"
+          v-if="!iosTab"
           type="button"
           class="haven-link-button"
           @click="emit('appearance')"
@@ -2954,7 +2955,39 @@ onBeforeUnmount(() => {
     </template>
     </template>
 
-    <div v-if="!iosTab || iosSettings" class="haven-actions haven-actions--start">
+    <SettingsHome v-if="iosSettings" @appearance="emit('appearance')" @lock="handleLock">
+      <template #data-actions>
+        <button
+          class="ios-settings__action"
+          type="button"
+          :disabled="verifying || files.length === 0 || importing || backupInFlight"
+          :aria-busy="verifying"
+          @click="handleVerify"
+        >
+          {{ verifying ? "正在校验完整性…" : "校验完整性" }}
+        </button>
+        <button
+          class="ios-settings__action"
+          type="button"
+          :disabled="backupInFlight || importing"
+          :aria-busy="backupState.status === 'running' || backupState.status === 'verifying'"
+          @click="handleBackupVault"
+        >
+          {{ backupState.status === "running" ? "正在备份…" : "备份保险库" }}
+        </button>
+        <button
+          class="ios-settings__action"
+          type="button"
+          :disabled="restoreState.status === 'running' || backupInFlight || importing"
+          :aria-busy="restoreState.status === 'running'"
+          @click="handleRestoreVault"
+        >
+          {{ restoreState.status === "running" ? "正在恢复…" : "恢复保险库" }}
+        </button>
+      </template>
+    </SettingsHome>
+
+    <div v-if="!iosTab" class="haven-actions haven-actions--start">
       <div class="haven-actions__row">
         <n-button
           v-if="!iosTab"
