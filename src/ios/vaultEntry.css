@@ -1,10 +1,6 @@
 .ios-shell .haven-entry-screen {
-  --entry-warm: var(--aperture-surface);
   --entry-gutter: clamp(16px, 5.3vw, 24px);
 }
-
-.ios-shell[data-aperture-palette="ink"] .haven-entry-screen { --entry-warm: #27302f; }
-.ios-shell[data-aperture-palette="paper"] .haven-entry-screen { --entry-warm: #f3ede2; }
 
 .ios-shell .haven-entry-screen[data-vault-view] > .haven-screen__content {
   align-items: center;
@@ -18,12 +14,34 @@
   padding-top: calc(env(safe-area-inset-top) + 60px);
 }
 
-.ios-shell .haven-entry-screen--keyboard[data-vault-view="locked"] > .haven-screen__content {
-  flex: 0 1 auto;
-  box-sizing: border-box;
-  max-block-size: var(--entry-visible-height);
-  padding-bottom: 12px;
+.ios-shell .haven-entry-screen--keyboard[data-vault-view] {
+  position: absolute;
+  inset: var(--entry-visible-top) 0 auto;
+  block-size: var(--entry-visible-height);
+  overflow: clip;
+  overscroll-behavior: none;
+  touch-action: pan-x pinch-zoom;
+  container: entry-keyboard / size;
 }
+
+.ios-shell .haven-entry-screen--keyboard[data-vault-view] > .haven-screen__content {
+  box-sizing: border-box;
+  flex: 1 1 0;
+  padding: max(8px, calc(env(safe-area-inset-top) - var(--entry-visible-top) + 4px))
+    max(var(--entry-gutter, 16px), env(safe-area-inset-right)) 8px
+    max(var(--entry-gutter, 16px), env(safe-area-inset-left));
+  overflow: clip;
+  overscroll-behavior: none;
+}
+
+/* Keep keyboard navigation usable when accessibility text cannot fit in the viewport. */
+@container entry-keyboard (height < 210px) {
+  .ios-shell .haven-entry-screen--keyboard[data-vault-view] > .haven-screen__content {
+    overflow: hidden auto;
+  }
+}
+
+.ios-shell .haven-entry-screen--keyboard > .haven-appearance { display: none; }
 
 .ios-shell .haven-entry-screen .haven-appearance {
   z-index: 2;
@@ -115,13 +133,16 @@
   background: transparent;
 }
 
-.ios-shell .vault-entry--welcome { padding-top: 58px; }
+.ios-shell .vault-entry--welcome {
+  padding-top: clamp(40px, 8dvh, 76px);
+  gap: clamp(20px, 5dvh, 56px);
+}
 
 .ios-shell .vault-entry-welcome__hero {
   display: grid;
-  gap: 20px;
-  padding: 24px;
-  background: var(--entry-warm);
+  gap: 18px;
+  padding-inline-start: 16px;
+  border-inline-start: 2px solid var(--aperture-accent);
 }
 
 .ios-shell .vault-entry-welcome__hero .vault-entry-mark {
@@ -135,11 +156,72 @@
   letter-spacing: -.035em;
 }
 
-.ios-shell .vault-entry-welcome__hero p,
-.ios-shell .vault-entry-welcome__actions p {
+.ios-shell .vault-entry-welcome__hero p {
   margin: 8px 0 0;
   color: var(--aperture-muted);
   font-size: .875em;
+}
+
+.ios-shell .vault-entry-welcome__principles {
+  margin: 0;
+  border-block-start: 1px solid var(--aperture-line);
+}
+
+.ios-shell .vault-entry-welcome__principles > div {
+  display: grid;
+  grid-template-columns: minmax(4em, auto) 1fr;
+  gap: 12px;
+  padding-block: clamp(9px, 1.8dvh, 17px);
+  border-block-end: 1px solid var(--aperture-line);
+}
+
+.ios-shell .vault-entry-welcome__principles dt { font-weight: 650; }
+.ios-shell .vault-entry-welcome__principles dd {
+  margin: 0;
+  color: var(--aperture-muted);
+  overflow-wrap: anywhere;
+}
+
+.ios-shell .haven-entry-screen--keyboard .vault-create-ios {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  padding: 0;
+}
+
+.ios-shell .haven-entry-screen--keyboard .vault-create-ios :is(
+  .haven-eyebrow, .haven-lead, .vault-create-location, .haven-rule-list,
+  .haven-counter, .haven-strength, .haven-hint
+) { display: none; }
+
+.ios-shell .haven-entry-screen--keyboard .vault-create-ios :is(
+  .haven-section-title, .haven-field, .haven-checkline, .haven-error, .haven-actions
+) { margin: 0; }
+
+.ios-shell .haven-entry-screen--keyboard .vault-create-ios .haven-section-title { font-size: 1.25em; }
+
+.ios-shell .vault-create-ack-compact { display: none; }
+.ios-shell .haven-entry-screen--keyboard .vault-create-ack-full { display: none; }
+.ios-shell .haven-entry-screen--keyboard .vault-create-ack-compact { display: inline; }
+
+@container entry-keyboard (height < 320px) {
+  .vault-create-ios :is(.vault-create-password, .vault-create-confirm) {
+    display: grid;
+    grid-template-columns: minmax(4.5em, auto) minmax(0, 1fr);
+    align-items: center;
+    gap: 4px 8px;
+  }
+
+  .vault-create-confirm > p { grid-column: 2; }
+}
+
+@container entry-keyboard (width > 500px) and (height < 340px) {
+  .ios-shell .haven-entry-screen--keyboard .vault-create-ios {
+    max-width: 740px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 14px;
+  }
+  .vault-create-ios > :not(.vault-create-password, .vault-create-confirm) { grid-column: 1 / -1; }
 }
 
 .ios-shell .vault-entry-welcome__actions {

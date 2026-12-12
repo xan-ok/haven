@@ -290,13 +290,22 @@
   display: grid;
   place-items: center;
 }
-.aperture-viewer__neighbor {
+.aperture-viewer__slide {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
+  display: grid;
+  place-items: center;
   pointer-events: none;
 }
-.aperture-viewer__neighbor--previous { transform: translateX(-100%); }
-.aperture-viewer__neighbor--next { transform: translateX(100%); }
+.aperture-viewer__slide .aperture-viewer__image {
+  width: var(--image-width);
+  height: var(--image-height);
+  transform: var(--image-transform);
+}
+.aperture-viewer__image-error {
+  position: absolute;
+  inset: auto 12px 25%;
+  margin-inline: auto;
+  background: var(--viewer-surface);
+  border-radius: 8px;
+}

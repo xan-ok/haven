@@ -1,0 +1,11 @@
+{
+  "version": "0.1.4",
+  "bundle": {
+    "iOS": {
+      "bundleVersion": "0.1.4"
+    }
+  },
+  "build": {
+    "beforeBuildCommand": "node scripts/prepare-ios-icon.mjs && npm run build"
+  }
+}

@@ -286,8 +286,12 @@ const viewerFiles = computed(() => {
 const viewerIndex = computed(() => viewerFiles.value.findIndex(({ id }) => id === iosViewer.value?.id));
 const viewerItem = computed(() => viewerFiles.value[viewerIndex.value]);
 const viewerKind = computed(() => mediaKind(viewerItem.value));
+const viewerAdjacent = computed(() => ({
+  previous: viewerFiles.value[viewerIndex.value - 1] ?? null,
+  next: viewerFiles.value[viewerIndex.value + 1] ?? null,
+}));
 const viewerState = computed(() => ({
-  image: previewState.value,
+  image: { status: "ready" },
   video: videoState.value,
   pdf: pdfState.value,
   document: { status: "ready" },
@@ -915,7 +919,7 @@ function handleFileClick(file) {
   closeDetails();
   pdfPreview.close();
   videoPreview.close();
-  preview.open(file);
+  if (!props.iosTab) preview.open(file);
 }
 
 function handleDetailsClick(file) {
@@ -3056,10 +3060,12 @@ onBeforeUnmount(() => {
       :kind="viewerKind"
       :state="viewerState"
       :index="viewerIndex"
+      :adjacent="viewerAdjacent"
       :count="viewerFiles.length"
       :source-rect="viewerSourceRect"
       :busy-favorite="favoriteBusy.has(viewerItem.id)"
       @close="closeIosViewer()"
+      @locked="closeAllPreviews(); emit('lock')"
       @step="changeIosMedia"
       @retry="retryIosMedia"
       @action="handleIosViewerAction"

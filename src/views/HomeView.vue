@@ -55,20 +55,23 @@ const showTabs = computed(() =>
   props.ios && showIosNavigation(view.value, privacyCover.value, immersive.value || themeCenterOpen.value),
 );
 const entryScreen = computed(() => props.ios && ["uninitialized", "locked", "unavailable"].includes(view.value));
-const entryVisibleHeight = ref(null);
-const entryViewport = computed(() => entryScreen.value && entryVisibleHeight.value
-  ? { "--entry-visible-height": `${entryVisibleHeight.value}px` }
-  : undefined);
+const entryKeyboard = ref(null);
+const entryViewport = computed(() => entryKeyboard.value ? {
+  "--entry-visible-height": `${entryKeyboard.value.height}px`,
+  "--entry-visible-top": `${entryKeyboard.value.top}px`,
+} : undefined);
 
 function updateEntryViewport() {
   const viewport = window.visualViewport;
-  if (!viewport || view.value !== "locked") {
-    entryVisibleHeight.value = null;
+  const passwordPage = view.value === "locked" || view.value === "creating";
+  if (!viewport || !passwordPage || viewport.scale !== 1) {
+    entryKeyboard.value = null;
     return;
   }
-  // WKWebView can resize the visual viewport without resizing its layout viewport.
-  entryVisibleHeight.value = viewport.scale === 1 && Math.max(window.innerHeight, document.documentElement.clientHeight) - viewport.height > 1
-    ? Math.round(viewport.height)
+  const layoutHeight = recoveryView.value?.parentElement?.clientHeight ?? document.documentElement.clientHeight;
+  // Use the full visible viewport once, including any pan WebKit applies to show the field.
+  entryKeyboard.value = Math.max(layoutHeight, window.innerHeight) - viewport.height > 1
+    ? { height: Math.floor(viewport.height), top: Math.max(0, viewport.offsetTop) }
     : null;
 }
 
@@ -328,6 +331,7 @@ async function checkIdle() {
 onMounted(async () => {
   if (props.ios) {
     window.visualViewport?.addEventListener("resize", updateEntryViewport);
+    window.visualViewport?.addEventListener("scroll", updateEntryViewport);
     window.addEventListener("resize", updateEntryViewport);
   }
   ACTIVITY_EVENTS.forEach((name) =>
@@ -356,6 +360,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener("resize", updateEntryViewport);
+  window.visualViewport?.removeEventListener("scroll", updateEntryViewport);
   window.removeEventListener("resize", updateEntryViewport);
   disposed = true;
   lifecycleGeneration += 1;
@@ -372,7 +377,7 @@ onBeforeUnmount(() => {
 
 <template>
   <main ref="recoveryView" class="haven-screen"
-    :class="{ 'haven-aperture-screen': apertureScreen, 'haven-entry-screen': entryScreen, 'haven-entry-screen--keyboard': entryScreen && entryVisibleHeight }"
+    :class="{ 'haven-aperture-screen': apertureScreen, 'haven-entry-screen': entryScreen, 'haven-entry-screen--keyboard': entryKeyboard, 'haven-entry-screen--creating': ios && view === 'creating' }"
     :style="entryViewport"
     :data-vault-view="view">
     <div v-if="privacyCover" class="haven-privacy-cover" aria-hidden="true">
@@ -445,6 +450,7 @@ onBeforeUnmount(() => {
 
     <CreateVaultPanel
       v-else-if="view === 'creating'"
+      :ios="ios"
       @created="handleCreated"
       @cancel="handleCancelCreate"
     />
@@ -510,9 +516,13 @@ onBeforeUnmount(() => {
           <p lang="en">A Private World, Beautifully Ordered.</p>
         </div>
       </div>
+      <dl class="vault-entry-welcome__principles">
+        <div><dt>本地加密</dt><dd>用主密码保护你的照片和文件。</dd></div>
+        <div><dt>离线可用</dt><dd>浏览、整理和预览，无需联网。</dd></div>
+        <div><dt>私密存储</dt><dd>保险库保存在这台设备上。</dd></div>
+      </dl>
       <div class="vault-entry-welcome__actions">
         <button type="button" class="vault-entry-primary" @click="startCreate">创建保险库</button>
-        <p>数据保存在本机，无需联网。</p>
       </div>
     </section>
 

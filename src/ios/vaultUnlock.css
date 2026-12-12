@@ -126,32 +126,24 @@
   cursor: pointer;
 }
 
-.haven-entry-screen--keyboard .vault-entry--locked {
+.ios-shell .haven-entry-screen--keyboard .vault-entry--locked {
   gap: 8px;
+  min-height: 0;
+  padding-bottom: 0;
 }
 
-.haven-entry-screen--keyboard .vault-unlock-header {
-  margin-top: 0;
-}
+.haven-entry-screen--keyboard .vault-unlock-header,
+.haven-entry-screen--keyboard .vault-unlock-form { margin-top: 0; }
 
-.haven-entry-screen--keyboard .vault-unlock-lead {
-  display: none;
-}
+.haven-entry-screen--keyboard .vault-unlock-lead,
+.haven-entry-screen--keyboard .vault-unlock-support { display: none; }
 
-.haven-entry-screen--keyboard .vault-unlock-form {
-  margin-top: 0;
-}
-
-@media (orientation: landscape) {
+@container entry-keyboard (height < 340px) {
   .haven-entry-screen--keyboard .vault-entry--locked .vault-entry-mark,
-  .haven-entry-screen--keyboard .vault-unlock-kicker {
-    display: none;
-  }
-
-  .haven-entry-screen--keyboard .vault-entry--locked,
-  .haven-entry-screen--keyboard .vault-unlock-form {
-    gap: 4px;
-  }
+  .haven-entry-screen--keyboard .vault-unlock-kicker { display: none; }
+  .haven-entry-screen--keyboard .vault-unlock-header h1 { font-size: 1.25em; }
+  .haven-entry-screen--keyboard .vault-unlock-form { gap: 4px; }
+  .haven-entry-screen--keyboard .vault-unlock-form .vault-entry-primary { margin-top: 0; }
 }
 
 .vault-unlock-announcement {

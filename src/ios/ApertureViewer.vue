@@ -1,9 +1,12 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import PdfPreview from "../components/PdfPreview.vue";
 import VideoPreview from "../components/VideoPreview.vue";
 import DocumentPreview from "./DocumentPreview.vue";
 import { clampPan, fitImage, gestureAction, gestureAxis, zoomAt } from "./viewerGesture.js";
+import { createImageDeck } from "./imageDeck.js";
+import { previewTypeFor } from "../lib/previewController.js";
+import { previewImage } from "../lib/vaultClient.js";
 import "./apertureViewer.css";
 
 const props = defineProps({
@@ -12,10 +15,11 @@ const props = defineProps({
   state: { type: Object, required: true },
   index: { type: Number, required: true },
   count: { type: Number, required: true },
+  adjacent: { type: Object, required: true },
   sourceRect: { type: Object, default: null },
   busyFavorite: Boolean,
 });
-const emit = defineEmits(["close", "step", "retry", "action", "duration"]);
+const emit = defineEmits(["close", "locked", "step", "retry", "action", "duration"]);
 
 const viewer = ref(null);
 const stage = ref(null);
@@ -29,26 +33,46 @@ const cornerStart = ref(null);
 const cornerEnd = ref(null);
 const controls = ref(true);
 const closing = ref(false);
-const imageFailed = ref(false);
+const entries = shallowRef(new Map());
+const deck = createImageDeck({ loadBytes: previewImage, notify: next => { entries.value = next; } });
+const imageError = ref("");
+const current = computed(() => entries.value.get(props.item.id));
+const state = computed(() => props.kind === "image" ? current.value ?? { status: "loading" } : props.state);
+const deckFiles = computed(() => [
+  { file: props.adjacent.previous, offset: -1 },
+  { file: props.item, offset: 0 },
+  { file: props.adjacent.next, offset: 1 },
+].filter(({ file }) => previewTypeFor(file?.name)));
+const slides = computed(() => deckFiles.value.flatMap(({ file, offset }) => {
+  const image = entries.value.get(file.id)?.image;
+  return image ? [{ file, offset, image }] : [];
+}));
+const vDecodedImage = {
+  mounted(element, { value }) { element.append(value.element); },
+};
 const zoom = ref(1);
 const panControls = ref(false);
 const pan = ref({ x: 0, y: 0 });
 const drag = ref({ x: 0, y: 0 });
-const neighbors = ref({ previous: "", next: "" });
-const image = ref({ width: 0, height: 0 });
 const frame = ref({ width: 0, height: 0 });
-const fitted = computed(() => fitImage(image.value, frame.value));
-const canZoom = computed(() => props.kind === "image" && props.state.status === "ready" && !!fitted.value.width && !imageFailed.value);
+const fitted = computed(() => fitImage(current.value?.image ?? {}, frame.value));
+const canZoom = computed(() => props.kind === "image" && state.value.status === "ready" && !!fitted.value.width);
 const gestureStyle = computed(() => {
   const progress = Math.min(1, Math.max(0, drag.value.y) / Math.max(1, frame.value.height * .72));
   return { "--viewer-shade": 1 - progress, "--viewer-reveal": Math.min(1, Math.max(0, -drag.value.y) / 96) };
 });
 const controlsVisible = computed(() => controls.value || !canZoom.value);
-const imageStyle = computed(() => ({
-  width: fitted.value.width + "px",
-  height: fitted.value.height + "px",
-  transform: `translate(${pan.value.x}px, ${pan.value.y}px) scale(${zoom.value})`,
-}));
+function slideStyle({ image, offset }) {
+  const size = fitImage(image, frame.value);
+  return {
+    transform: `translateX(${offset * 100}%)`,
+    "--image-width": size.width + "px",
+    "--image-height": size.height + "px",
+    "--image-transform": offset === 0
+      ? `translate(${pan.value.x}px, ${pan.value.y}px) scale(${zoom.value})`
+      : "none",
+  };
+}
 
 let pointer = null;
 let tap = null;
@@ -86,7 +110,6 @@ function cancelInput() {
   gestureGeneration += 1;
   motion?.cancel();
   motion = null;
-  neighbors.value = { previous: "", next: "" };
   cancelPointer();
   clearTap();
 }
@@ -106,20 +129,45 @@ function resetMedia() {
   zoom.value = 1;
   panControls.value = false;
   pan.value = { x: 0, y: 0 };
-  image.value = { width: 0, height: 0 };
-  imageFailed.value = false;
+  imageError.value = "";
 }
 
-watch(() => [props.item.id, props.state.url], resetMedia);
-watch(() => props.item.id, () => { controls.value = true; });
+watch(() => [props.kind, ...deckFiles.value.map(({ file }) => file.id)], async (_, __, onCleanup) => {
+  let active = true;
+  onCleanup(() => { active = false; });
+  if (props.kind !== "image") {
+    deck.clear();
+    return;
+  }
+  const id = props.item.id;
+  deck.retain(new Set(deckFiles.value.map(({ file }) => file.id)), id);
+  await deck.request(props.item);
+  if (!active || id !== props.item.id || closing.value || !current.value?.image) return;
+  // Preload only immediate, reasonably sized neighbors, one decode at a time.
+  for (const { file, offset } of deckFiles.value) {
+    if (!active || id !== props.item.id || closing.value) break;
+    if (offset && file.size <= 8 * 1024 * 1024) await deck.request(file, { preload: true });
+  }
+}, { immediate: true });
 
-function imageLoaded(event) {
-  image.value = { width: event.target.naturalWidth, height: event.target.naturalHeight };
-  if (!entered && props.item.id === entryId) {
+watch(() => props.item.id, () => {
+  controls.value = true;
+  resetMedia();
+});
+
+watch(entries, () => {
+  if ([...entries.value.values()].some(entry => entry.code === "NOT_UNLOCKED")) {
+    deck.clear();
+    emit("locked");
+  }
+});
+
+watch(() => current.value?.image, (image) => {
+  if (image && !entered && props.item.id === entryId) {
     entered = true;
     nextTick(() => markAnchor());
   }
-}
+});
 
 function focus(target) {
   target?.focus({ preventScroll: true });
@@ -177,11 +225,14 @@ async function settleDrag(action) {
     emit("close");
     return;
   }
-  motion?.cancel();
-  motion = null;
   drag.value = { x: 0, y: 0 };
   if (action === "next" || action === "previous") {
-    step(action === "next" ? 1 : -1);
+    emit("step", action === "next" ? 1 : -1);
+    await nextTick();
+  }
+  if (generation === gestureGeneration) {
+    motion?.cancel();
+    motion = null;
   }
 }
 
@@ -208,7 +259,8 @@ function closeActions(restoreFocus = true) {
 function retry() {
   resetMedia();
   closeActions();
-  emit("retry");
+  if (props.kind === "image") void deck.request(props.item, { retry: true });
+  else emit("retry");
 }
 
 function applyAction(action) {
@@ -217,10 +269,29 @@ function applyAction(action) {
   emit("action", action);
 }
 
-function step(delta) {
-  if (closing.value || (delta < 0 && props.index <= 0) || (delta > 0 && props.index >= props.count - 1)) return;
-  cancelInput();
-  emit("step", delta);
+async function step(delta, swipe = false) {
+  const file = delta < 0 ? props.adjacent.previous : props.adjacent.next;
+  if (closing.value || motion || !file) return;
+  if (props.kind !== "image" || !previewTypeFor(file.name)) {
+    cancelInput();
+    emit("step", delta);
+    return;
+  }
+
+  const ticket = ++gestureGeneration;
+  imageError.value = "";
+  if (!entries.value.get(file.id)?.image) deck.retain(new Set([props.item.id, file.id]), props.item.id);
+  const image = await deck.request(file, { retry: true });
+  if (ticket !== gestureGeneration || !mounted || closing.value) return;
+  if (!image) {
+    imageError.value = entries.value.get(file.id)?.message || "无法打开相邻图片。";
+    await settleDrag(null);
+    return;
+  }
+  await nextTick();
+  if (ticket !== gestureGeneration) return;
+  if (swipe && canZoom.value) await settleDrag(delta < 0 ? "previous" : "next");
+  else emit("step", delta);
 }
 
 function stopFolds() {
@@ -277,6 +348,7 @@ async function requestClose() {
 function handleVisibility() {
   if (document.visibilityState !== "hidden") return;
   cancelInput();
+  deck.clear();
   stopFolds();
   closeActions(false);
   if (viewer.value?.open) viewer.value.close();
@@ -288,18 +360,6 @@ function lostPointerCapture(event) {
   if (event.pointerId === pointer?.id) cancelInput();
 }
 
-function visibleNeighborThumbnails() {
-  const id = CSS.escape(props.item.id);
-  const tile = document.querySelector(`[data-photo-id="${id}"]`);
-  if (!tile) return { previous: "", next: "" };
-  const tiles = Array.from(tile.closest(".photo-home")?.querySelectorAll("[data-photo-id]") ?? []);
-  const index = tiles.indexOf(tile);
-  return {
-    previous: tiles[index - 1]?.querySelector("img")?.currentSrc ?? "",
-    next: tiles[index + 1]?.querySelector("img")?.currentSrc ?? "",
-  };
-}
-
 function pointerDown(event) {
   if (!event.isPrimary) {
     cancelInput();
@@ -308,6 +368,9 @@ function pointerDown(event) {
   if (event.button !== 0 || motion || closing.value || !canZoom.value || actions.value?.open) return;
   const bounds = imagePlane.value.getBoundingClientRect();
   if (event.clientX < bounds.left || event.clientX > bounds.right) return;
+  gestureGeneration += 1;
+  drag.value = { x: 0, y: 0 };
+  imageError.value = "";
   pointer = {
     id: event.pointerId,
     x: event.clientX,
@@ -320,7 +383,6 @@ function pointerDown(event) {
   };
   event.currentTarget.setPointerCapture(event.pointerId);
   if (zoom.value !== 1) return;
-  neighbors.value = visibleNeighborThumbnails();
   pressTimer = setTimeout(() => openActions(), 480);
 }
 
@@ -344,8 +406,9 @@ function pointerMove(event) {
   pointer.samples.push({ x: event.clientX, y: event.clientY, time: now });
   pointer.axis ||= gestureAxis(dx, dy);
   if (pointer.axis === "horizontal") {
-    const boundary = dx < 0 ? props.index >= props.count - 1 : props.index <= 0;
-    drag.value = { x: boundary ? dx / (1 + Math.abs(dx) / 56) : dx, y: 0 };
+    const target = dx < 0 ? props.adjacent.next : props.adjacent.previous;
+    const ready = entries.value.get(target?.id)?.status === "ready";
+    drag.value = { x: ready ? Math.min(frame.value.width, Math.max(-frame.value.width, dx)) : dx / (1 + Math.abs(dx) / 56), y: 0 };
   }
   if (pointer.axis === "vertical") drag.value = { x: 0, y: dy >= 0 ? dy : dy / (1 + Math.abs(dy) / 170) };
 }
@@ -364,7 +427,8 @@ function pointerUp(event) {
     const velocity = recent ? { x: (event.clientX - recent.x) / ms, y: (event.clientY - recent.y) / ms } : { x: 0, y: 0 };
     let action = gestureAction(current.axis || gestureAxis(dx, dy), dx, dy, event.timeStamp - current.time, frame.value, velocity);
     if ((action === "next" && props.index >= props.count - 1) || (action === "previous" && props.index <= 0)) action = null;
-    void settleDrag(action);
+    if (action === "next" || action === "previous") void step(action === "next" ? 1 : -1, true);
+    else void settleDrag(action);
     return;
   }
   drag.value = { x: 0, y: 0 };
@@ -416,6 +480,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   mounted = false;
   cancelInput();
+  deck.clear();
   stopFolds();
   resize?.disconnect();
   document.removeEventListener("visibilitychange", handleVisibility);
@@ -434,46 +499,44 @@ onBeforeUnmount(() => {
     @keydown="onViewerKey"
   >
     <div ref="stage" class="aperture-viewer__stage" :class="`aperture-viewer__stage--${kind}`">
+      <template v-if="kind === 'image'">
+        <div ref="picture" class="aperture-viewer__picture" :style="{ transform: `translate(${drag.x}px, ${drag.y}px)` }">
+          <div
+            v-for="slide in slides"
+            :key="slide.file.id"
+            v-decoded-image="slide.image"
+            class="aperture-viewer__slide"
+            :style="slideStyle(slide)"
+            :aria-hidden="slide.offset !== 0"
+          ></div>
+        </div>
+        <div class="aperture-viewer__action-peek" aria-hidden="true">文件操作</div>
+        <div
+          v-if="canZoom"
+          ref="imagePlane"
+          class="aperture-viewer__gesture-plane"
+          aria-hidden="true"
+          @pointerdown="pointerDown"
+          @pointermove="pointerMove"
+          @pointerup="pointerUp"
+          @pointercancel="cancelPointer(true); void settleDrag(null)"
+          @lostpointercapture="lostPointerCapture"
+          @contextmenu.prevent
+        ></div>
+      </template>
       <div v-if="state.status === 'loading'" class="aperture-viewer__status" role="status">
         正在打开预览…
       </div>
-      <div v-else-if="state.status === 'error' || imageFailed" class="aperture-viewer__status" role="alert">
-        <p>{{ imageFailed ? '无法显示此图片。' : state.message }}</p>
+      <div v-else-if="state.status === 'error'" class="aperture-viewer__status" role="alert">
+        <p>{{ state.message }}</p>
         <button type="button" @click="retry">重新载入</button>
       </div>
-      <template v-else-if="state.status === 'ready'">
-        <template v-if="kind === 'image'">
-          <div ref="picture" class="aperture-viewer__picture" :style="{ transform: `translate(${drag.x}px, ${drag.y}px)` }">
-          <img
-            :key="state.url"
-            class="aperture-viewer__image"
-            :src="state.url"
-            :alt="item.name"
-            :style="imageStyle"
-            draggable="false"
-            @load="imageLoaded"
-            @error="imageFailed = true"
-          >
-            <img v-if="neighbors.previous" class="aperture-viewer__neighbor aperture-viewer__neighbor--previous"
-              :src="neighbors.previous" alt="" aria-hidden="true" draggable="false">
-            <img v-if="neighbors.next" class="aperture-viewer__neighbor aperture-viewer__neighbor--next"
-              :src="neighbors.next" alt="" aria-hidden="true" draggable="false">
-          </div>
-          <div class="aperture-viewer__action-peek" aria-hidden="true">文件操作</div>
-          <div
-            ref="imagePlane"
-            class="aperture-viewer__gesture-plane"
-            aria-hidden="true"
-            @pointerdown="pointerDown"
-            @pointermove="pointerMove"
-            @pointerup="pointerUp"
-            @pointercancel="cancelPointer(true); void settleDrag(null)"
-            @lostpointercapture="lostPointerCapture"
-            @contextmenu.prevent
-          ></div>
-        </template>
+      <div v-else-if="imageError" class="aperture-viewer__status aperture-viewer__image-error" role="status">
+        {{ imageError }}
+      </div>
+      <template v-else-if="state.status === 'ready' && kind !== 'image'">
         <VideoPreview
-          v-else-if="kind === 'video'"
+          v-if="kind === 'video'"
           :key="item.id"
           :url="state.url"
           :name="item.name"

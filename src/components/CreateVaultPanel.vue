@@ -15,6 +15,8 @@ import {
   validateCreation,
 } from "../lib/password.js";
 
+defineProps({ ios: Boolean });
+
 const emit = defineEmits(["created", "cancel"]);
 
 const parentDir = ref("");
@@ -93,7 +95,7 @@ async function submit() {
 </script>
 
 <template>
-  <section class="haven-card" aria-labelledby="create-title">
+  <section class="haven-card" :class="{ 'vault-create-ios': ios }" aria-labelledby="create-title">
     <p class="haven-eyebrow">创建保险库</p>
     <h1 id="create-title" class="haven-section-title">给抽屉上一把锁</h1>
     <p class="haven-lead">
@@ -102,7 +104,7 @@ async function submit() {
         : "Haven 会在你选择的位置创建「我的保险库」。主密码只用于加密，不会被保存。" }}
     </p>
 
-    <div class="haven-field">
+    <div class="haven-field vault-create-location">
       <span class="haven-label">存放位置</span>
       <div v-if="!mobile" class="haven-actions__row" style="justify-content: flex-start">
         <n-button size="small" secondary :disabled="submitting" @click="pickDirectory">
@@ -116,7 +118,7 @@ async function submit() {
       <p v-if="parentDir && !mobile" class="haven-path">{{ parentDir }}</p>
     </div>
 
-    <div class="haven-field">
+    <div class="haven-field vault-create-password">
       <div class="haven-field__head">
         <span class="haven-label">主密码</span>
         <span class="haven-counter">{{ charCount }} 个字符</span>
@@ -144,7 +146,7 @@ async function submit() {
       </div>
     </div>
 
-    <div class="haven-field">
+    <div class="haven-field vault-create-confirm">
       <span class="haven-label">确认主密码</span>
       <n-input
         v-model:value="confirm"
@@ -168,7 +170,8 @@ async function submit() {
 
     <div class="haven-checkline">
       <n-checkbox v-model:checked="acknowledged" :disabled="submitting">
-        我已了解：忘记主密码将无法恢复任何文件，Haven 不提供找回方式。
+        <span class="vault-create-ack-full">我已了解：忘记主密码将无法恢复任何文件，Haven 不提供找回方式。</span>
+        <span v-if="ios" class="vault-create-ack-compact">我已了解，主密码无法找回。</span>
       </n-checkbox>
     </div>
 
